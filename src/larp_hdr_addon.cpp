@@ -1,4 +1,4 @@
-// larp-hdr.addon64 v1.3.0 - RenoDX HDR Add-on for larp (ReShade 6+)
+// larp-hdr.addon64 v1.4.0 - RenoDX HDR Add-on for larp (ReShade 6+)
 // - Unlocks native HDR10 / scRGB presentation on larp-based builds and forks
 //   via Xbox GDK HDR GUID discovery + DXGI SetColorSpace1 (steps aside if LARP_HDR=1 is active).
 // - Injects a true pre-UI linear AP1 RenoDX tone mapper + OKLab/OKLCh color science + full-range
@@ -162,6 +162,36 @@ struct DisplayCaps {
     float max_ff_nits = 250.0f;
 };
 
+// Shader binding ABI for host larp forks
+enum ShaderAbi : uint8_t {
+    kAbiClassic = 0, // b0/space0 (ud[2]), t252 + t253, s0..s2
+    kAbiLmbUldc = 1, // b0/b1 space3 flat tables, packed shifts, global s0..s26 (s2/s3/s0)
+    kAbiLmbT252 = 2, // b0/space0 (compact ud[0]), t252 packed shifts (no t253), global s0..s26
+};
+
+struct LayoutInfo {
+    uint32_t param_index = UINT32_MAX;
+    uint8_t  abi = kAbiClassic;
+    bool     is_root_cbv = false;    // true = Root CBV (push_descriptors), false = 32-bit Root Constants
+    bool     host_owned_b13 = false; // true = host already declared b13/space50
+};
+
+static constexpr uint32_t kCbvSlotBytes = 256u;
+static constexpr uint32_t kCbvRingPairs = 32u; // 32 pairs x 2 slots (Composite + PQ/UI) = 16 KiB
+static constexpr uint32_t kCbvRingBytes = kCbvSlotBytes * kCbvRingPairs * 2u;
+
+struct __declspec(uuid("b3c71a42-9f05-4e82-a416-7d2f9e0c5b11")) DeviceCbvRing {
+    reshade::api::resource res = {0};
+    uint8_t *mapped = nullptr;
+    std::mutex write_mutex;
+    std::atomic<uint32_t> active_pair{0};
+    std::atomic<uint64_t> last_seq{UINT64_MAX};
+    std::atomic<uint32_t> last_hv_slot{0};
+    std::atomic<uint32_t> last_strip_bits{UINT32_MAX};
+    std::atomic<uint32_t> last_grad_bits{UINT32_MAX};
+    std::atomic<uint8_t>  last_hdr_sync{0xFFu};
+};
+
 // Fixed lock-free table for tracked Composite + PQ + UI + 2-plane compositor PSOs (64 slots with freed-slot reuse — fixes H5)
 static constexpr size_t kMaxTrackedPsos = 64;
 struct AtomicTrackedPso {
@@ -171,6 +201,7 @@ struct AtomicTrackedPso {
     std::atomic<uint8_t>  kind{kShaderComposite};
     std::atomic<uint8_t>  pw_word{1};
     std::atomic<uint8_t>  flags_word{2};
+    std::atomic<uint8_t>  is_root_cbv{0};
 };
 
 // Per-command-list active tracked PSO state attached directly via ReShade private data (fixes M1:
@@ -181,6 +212,7 @@ struct __declspec(uuid("4a9f2d81-7b3e-4c19-9f5a-8d2e1b6c3a40")) ActiveCmdPso {
     uint8_t  kind = kShaderComposite;
     uint8_t  pw_word = 1;
     uint8_t  flags_word = 2;
+    bool     is_root_cbv = false;
     bool     active = false;
 };
 
@@ -217,7 +249,7 @@ void **g_patched_slot = nullptr;
 
 // Pipeline layout & PSO tracking (thread-safe across larp's multi-threaded PSO compilers)
 std::shared_mutex g_layout_mutex;
-std::unordered_map<uint64_t, uint32_t> g_layout_param_index;
+std::unordered_map<uint64_t, LayoutInfo> g_layout_info;
 std::unordered_map<uint64_t, PlanesLayoutInfo> g_planes_layout_info;
 
 std::mutex g_pso_write_mutex;
@@ -236,6 +268,8 @@ std::atomic<uint32_t> g_detected_heap_view_slot{606783u};
 std::atomic<bool>     g_host_no_gradient{false};
 std::atomic<bool>     g_host_no_overlay{false};
 std::atomic<bool>     g_host_no_vignette{false};
+std::atomic<bool>     g_host_b13_too_small{false};
+std::atomic<uint8_t>  g_active_abi{kAbiClassic};
 std::atomic<float>    g_screen_gradient_strength{0.0f};
 
 // Thread-local staging buffers for create_pipeline_layout & create_pipeline -> init_pipeline
@@ -243,7 +277,9 @@ thread_local std::vector<reshade::api::pipeline_layout_param> tl_layout_params;
 thread_local uint32_t tl_replaced_param_index = UINT32_MAX;
 thread_local uint8_t  tl_replaced_kind = kShaderComposite;
 thread_local uint8_t  tl_replaced_variant = 0;
+thread_local bool     tl_replaced_is_root_cbv = false;
 thread_local bool     tl_in_planes_override = false;
+thread_local bool     tl_in_cbv_override = false;
 
 uint64_t fnv1a64(const void *data, size_t size) {
     const auto *bytes = reinterpret_cast<const uint8_t *>(data);
@@ -292,17 +328,18 @@ bool matches_ps_dxbc_signature(const void *code, size_t code_size, size_t min_si
 }
 
 bool matches_composite_dxbc_signature(const void *code, size_t code_size) {
-    return matches_ps_dxbc_signature(code, code_size, 12000u, 65536u, kCompIsg1Hash, kCompOsg1Hash) ||
-           matches_ps_dxbc_signature(code, code_size, 12000u, 65536u, kCompDxcIsg1Hash, kCompDxcOsg1Hash);
+    return matches_ps_dxbc_signature(code, code_size, 12000u, 131072u, kCompIsg1Hash, kCompOsg1Hash) ||
+           matches_ps_dxbc_signature(code, code_size, 12000u, 131072u, kCompDxcIsg1Hash, kCompDxcOsg1Hash);
 }
 
 bool matches_pq_dxbc_signature(const void *code, size_t code_size) {
-    return matches_ps_dxbc_signature(code, code_size, 8000u, 16000u, kPqIsg1Hash, kPqOsg1Hash) ||
-           matches_ps_dxbc_signature(code, code_size, 8000u, 16000u, kPqDxcIsg1Hash, kPqDxcOsg1Hash);
+    return matches_ps_dxbc_signature(code, code_size, 7000u, 24000u, kPqIsg1Hash, kPqOsg1Hash) ||
+           matches_ps_dxbc_signature(code, code_size, 7000u, 24000u, kPqDxcIsg1Hash, kPqDxcOsg1Hash) ||
+           matches_ps_dxbc_signature(code, code_size, 7000u, 24000u, kPqLmbDxcIsg1Hash, kPqDxcOsg1Hash);
 }
 
 bool matches_ui_dxbc_signature(const void *code, size_t code_size) {
-    return matches_ps_dxbc_signature(code, code_size, 4000u, 12000u, kUiIsg1Hash, kUiOsg1Hash);
+    return matches_ps_dxbc_signature(code, code_size, 4000u, 16000u, kUiIsg1Hash, kUiOsg1Hash);
 }
 
 // Match larp's host 2-plane UI compositor pixel shader (SM 5.x SHEX/SHDR with ST.2084 PQ + BT.709->BT.2020 constants)
@@ -404,6 +441,12 @@ struct DxilAnalysis {
     bool has_vig_const = false;
     bool has_grad_const = false;
     bool has_overlay_const = false;
+    bool has_space3_a = false;
+    bool has_space3_b = false;
+    bool has_t252 = false;
+    bool has_t253 = false;
+    bool has_global_samplers = false;
+    bool has_b13_s50 = false;
     uint32_t heap_view_slot = 0;
 };
 
@@ -466,9 +509,10 @@ DxilAnalysis analyze_ps_dxil(const void *code, size_t code_size) {
 
     const uint8_t *bc = nullptr;
     size_t bc_sz = 0;
+    uint32_t psv_sampler_count = 0;
     for (uint32_t i = 0; i < chunk_count; ++i) {
         const uint32_t off = read_u32_le(b + 32u + i * 4u);
-        if (off + 32u > code_size) continue;
+        if (off + 8u > code_size) continue;
         const uint32_t clen = read_u32_le(b + off + 4u);
         if (off + 8u + clen > code_size) continue;
         if (std::memcmp(b + off, "DXIL", 4) == 0 && clen >= 24u) {
@@ -478,7 +522,30 @@ DxilAnalysis analyze_ps_dxil(const void *code, size_t code_size) {
             if (sz_bc >= 8u && abs_bc + sz_bc <= code_size && b[abs_bc] == 'B' && b[abs_bc + 1] == 'C') {
                 bc = b + abs_bc + 4u;
                 bc_sz = sz_bc - 4u;
-                break;
+            }
+        } else if (std::memcmp(b + off, "PSV0", 4) == 0 && clen >= 16u) {
+            const uint32_t info_sz = read_u32_le(b + off + 8u);
+            if (8u + info_sz + 8u <= clen) {
+                const uint32_t rcnt = read_u32_le(b + off + 12u + info_sz);
+                const uint32_t rstr = read_u32_le(b + off + 16u + info_sz);
+                if (rcnt <= 128u && rstr >= 16u && 16u + info_sz + rcnt * rstr <= clen) {
+                    for (uint32_t j = 0; j < rcnt; ++j) {
+                        const size_t at = static_cast<size_t>(off) + 20u + info_sz + j * rstr;
+                        const uint32_t kind  = read_u32_le(b + at);
+                        const uint32_t space = read_u32_le(b + at + 4u);
+                        const uint32_t lo    = read_u32_le(b + at + 8u);
+                        if (kind == 2u && space == 3u && lo == 0u) out.has_space3_a = true;
+                        else if (kind == 2u && space == 3u && lo == 1u) out.has_space3_b = true;
+                        else if (kind == 2u && space == 50u && lo == 13u) out.has_b13_s50 = true;
+                        else if (kind == 4u && space == 1u && lo == 252u) out.has_t252 = true;
+                        else if (kind == 4u && space == 1u && lo == 253u) out.has_t253 = true;
+                        else if (kind == 1u && space == 0u) {
+                            ++psv_sampler_count;
+                            if (lo >= 3u) out.has_global_samplers = true;
+                        }
+                    }
+                    if (psv_sampler_count >= 4u) out.has_global_samplers = true;
+                }
             }
         }
     }
@@ -488,15 +555,21 @@ DxilAnalysis analyze_ps_dxil(const void *code, size_t code_size) {
     std::unordered_map<uint32_t, std::vector<std::vector<BcAbbrevOp>>> block_info_abbrevs;
 
     uint32_t comp_mask = 0; // bits 0..5 for 1296, 992, 1216, 1248, 1280, 1344
+    uint32_t lmb_cb_mask = 0; // bits 0..2 for 1280, 1344, 1520
+    uint32_t b1_sig_mask = 0; // bits 0..4 for b1 space3 entries 31, 38, 39, 40, 42
     uint32_t hv_candidate = 0;
     uint32_t hv_count = 0;
     int64_t val_idx = 0;
     int64_t id_960 = -1;
     int64_t id_96 = -1;
+    int64_t id_resbind_b1s3 = -1;
     int64_t fn_inst_idx = 0;
     uint32_t add_960_cnt = 0;
     uint32_t add_96_cnt = 0;
     bool in_fn = false;
+    std::unordered_map<int64_t, int32_t> small_consts;
+    std::unordered_map<int64_t, bool> b1_handles;
+    std::unordered_map<int64_t, uint32_t> b1_load_reg;
 
     auto read_abbrev_def = [&](std::vector<BcAbbrevOp> &ops) -> bool {
         const uint64_t nops = r.vbr(5);
@@ -618,9 +691,13 @@ DxilAnalysis analyze_ps_dxil(const void *code, size_t code_size) {
                     ++val_idx;
                 } else if (cur_bid == 11) {
                     if (code != 1u) {
+                        const int64_t cur_cid = in_fn ? fn_inst_idx : val_idx;
                         if (code == 4u && !rec.empty()) {
                             const uint64_t v = rec[0];
                             const int64_t sv = (v & 1ULL) ? -static_cast<int64_t>(v >> 1) : static_cast<int64_t>(v >> 1);
+                            if (!in_fn && sv >= 0 && sv <= 255) {
+                                small_consts[cur_cid] = static_cast<int32_t>(sv);
+                            }
                             if (sv == 320) out.has_nmb = true;
                             else if (sv == 1088) out.has_mlut = true;
                             else if (sv == 960 && id_960 < 0 && !in_fn) id_960 = val_idx;
@@ -632,12 +709,23 @@ DxilAnalysis analyze_ps_dxil(const void *code, size_t code_size) {
                             else if (sv == 992) comp_mask |= 1u << 1;
                             else if (sv == 1216) comp_mask |= 1u << 2;
                             else if (sv == 1248) comp_mask |= 1u << 3;
-                            else if (sv == 1280) comp_mask |= 1u << 4;
-                            else if (sv == 1344) comp_mask |= 1u << 5;
+                            else if (sv == 1280) { comp_mask |= 1u << 4; lmb_cb_mask |= 1u << 0; }
+                            else if (sv == 1344) { comp_mask |= 1u << 5; lmb_cb_mask |= 1u << 1; }
+                            else if (sv == 1520) lmb_cb_mask |= 1u << 2;
                             else if (sv >= 100000 && sv <= 999998) {
                                 const uint32_t c = static_cast<uint32_t>(sv);
                                 if (hv_count == 0) { hv_candidate = c; hv_count = 1; }
                                 else if (hv_candidate != c) { ++hv_count; }
+                            }
+                        } else if (code == 7u && !in_fn && rec.size() == 4u && id_resbind_b1s3 < 0) {
+                            // CST_CODE_AGGREGATE: match %dx.types.ResBind { i32 1, i32 1, i32 3, i8 2 } (b1, space3)
+                            auto get_sc = [&](uint64_t cid) -> int32_t {
+                                auto it = small_consts.find(static_cast<int64_t>(cid));
+                                return (it != small_consts.end()) ? it->second : -1;
+                            };
+                            if (get_sc(rec[0]) == 1 && get_sc(rec[1]) == 1 &&
+                                get_sc(rec[2]) == 3 && get_sc(rec[3]) == 2) {
+                                id_resbind_b1s3 = cur_cid;
                             }
                         }
                         if (in_fn) ++fn_inst_idx;
@@ -649,6 +737,45 @@ DxilAnalysis analyze_ps_dxil(const void *code, size_t code_size) {
                         const int64_t b_op = fn_inst_idx - static_cast<int64_t>(rec[1]);
                         if (id_960 >= 0 && (a == id_960 || b_op == id_960)) ++add_960_cnt;
                         if (id_96 >= 0 && (a == id_96 || b_op == id_96)) ++add_96_cnt;
+                    } else if (code == 34u && out.has_space3_b && rec.size() >= 5u) {
+                        // FUNC_CODE_INST_CALL: track b1 space3 handle & cbufferLoadLegacy(b1, reg)
+                        const size_t fn_pos = (rec[1] & (1ULL << 15)) ? 3u : 2u;
+                        const size_t arg_base = fn_pos + 1u;
+                        if (arg_base + 2u <= rec.size()) {
+                            const int64_t a0 = fn_inst_idx - static_cast<int64_t>(rec[arg_base]);
+                            const int64_t a1 = fn_inst_idx - static_cast<int64_t>(rec[arg_base + 1u]);
+                            auto it_op = small_consts.find(a0);
+                            if (it_op != small_consts.end()) {
+                                const int32_t dxop = it_op->second;
+                                if (dxop == 217 && id_resbind_b1s3 >= 0 && a1 == id_resbind_b1s3) {
+                                    b1_handles[fn_inst_idx] = true;
+                                } else if (dxop == 216 && b1_handles.find(a1) != b1_handles.end()) {
+                                    b1_handles[fn_inst_idx] = true;
+                                } else if (dxop == 59 && arg_base + 3u <= rec.size() &&
+                                           b1_handles.find(a1) != b1_handles.end()) {
+                                    const int64_t a2 = fn_inst_idx - static_cast<int64_t>(rec[arg_base + 2u]);
+                                    auto it_reg = small_consts.find(a2);
+                                    if (it_reg != small_consts.end() && it_reg->second >= 0 && it_reg->second <= 15) {
+                                        b1_load_reg[fn_inst_idx] = static_cast<uint32_t>(it_reg->second);
+                                    }
+                                }
+                            }
+                        }
+                    } else if (code == 26u && out.has_space3_b && rec.size() >= 2u) {
+                        // FUNC_CODE_INST_EXTRACTVAL: decode b1 space3 Table B entry = reg * 4 + comp
+                        const int64_t agg = fn_inst_idx - static_cast<int64_t>(rec[0]);
+                        auto it_ld = b1_load_reg.find(agg);
+                        if (it_ld != b1_load_reg.end() && rec[1] < 4u) {
+                            const uint32_t entry = it_ld->second * 4u + static_cast<uint32_t>(rec[1]);
+                            if (entry == 10u) out.has_nmb = true;
+                            else if (entry == 30u) out.has_dm = true;
+                            else if (entry == 34u) out.has_mlut = true;
+                            else if (entry == 31u) b1_sig_mask |= 1u << 0;
+                            else if (entry == 38u) b1_sig_mask |= 1u << 1;
+                            else if (entry == 39u) b1_sig_mask |= 1u << 2;
+                            else if (entry == 40u) b1_sig_mask |= 1u << 3;
+                            else if (entry == 42u) b1_sig_mask |= 1u << 4;
+                        }
                     }
                     if (code != 1u && code != 10u && code != 11u && code != 12u && code != 15u &&
                         code != 24u && code != 31u && code != 32u && code != 35u && code != 36u &&
@@ -662,9 +789,19 @@ DxilAnalysis analyze_ps_dxil(const void *code, size_t code_size) {
 
     parse_block(parse_block, UINT32_MAX, 2u, 0, r.total_bits);
     out.parsed = !r.eof;
-    out.has_comp_sig = (comp_mask == 0x3Fu);
-    out.has_dm = (add_960_cnt >= 2u);
-    out.has_noise = (add_96_cnt >= 2u) || out.has_mlut;
+    // Match classic comp_mask (all 6 table/CB constants), LMB space3 b1_sig_mask (entries 31/38/39/40/42 + CB),
+    // or LMB compact-t252 (992/1216/1248/1280/1344 + 1520 = 0x5f0).
+    const bool classic_comp = (comp_mask == 0x3Fu);
+    const bool lmb_uldc_comp = out.has_space3_b && (b1_sig_mask == 0x1Fu) && (lmb_cb_mask == 0x7u);
+    const bool lmb_t252_comp = out.has_t252 && !out.has_t253 && ((comp_mask & 0x3Eu) == 0x3Eu) && (lmb_cb_mask == 0x7u);
+    out.has_comp_sig = classic_comp || lmb_uldc_comp || lmb_t252_comp;
+    if (!out.has_space3_b) {
+        out.has_dm = (add_960_cnt >= 2u);
+        out.has_noise = (add_96_cnt >= 2u) || out.has_mlut;
+    } else {
+        // In space3 ULDC mode, B+0x60 is table entry 3 (no +96 add), so film grain CB4(96) is the sole +96 add.
+        out.has_noise = (add_96_cnt >= 1u) || out.has_mlut;
+    }
     if (hv_count == 1u) out.heap_view_slot = hv_candidate;
     return out;
 }
@@ -1380,8 +1517,163 @@ void on_present(reshade::api::command_queue *, reshade::api::swapchain *, const 
     g_ui_synced_frame.store(synced, std::memory_order_relaxed);
 }
 
+void on_init_device(reshade::api::device *device) {
+    if (!device || device->get_api() != reshade::api::device_api::d3d12) return;
+    auto *ring = device->get_private_data<DeviceCbvRing>();
+    if (!ring) {
+        ring = device->create_private_data<DeviceCbvRing>();
+    }
+    if (!ring || ring->res.handle != 0) return;
+
+    reshade::api::resource_desc desc(
+        kCbvRingBytes,
+        reshade::api::memory_heap::upload,
+        reshade::api::resource_usage::constant_buffer);
+    reshade::api::resource res = {0};
+    if (!device->create_resource(desc, nullptr, reshade::api::resource_usage::cpu_access, &res) || res.handle == 0) {
+        log_warn("Failed to create 16 KiB upload CBV ring for Root CBV b13/space50 path.");
+        return;
+    }
+    void *mapped = nullptr;
+    if (!device->map_buffer_region(res, 0, UINT64_MAX, reshade::api::map_access::write_only, &mapped) || !mapped) {
+        log_warn("Failed to persistently map upload CBV ring.");
+        device->destroy_resource(res);
+        return;
+    }
+    std::memset(mapped, 0, kCbvRingBytes);
+    ring->res = res;
+    ring->mapped = static_cast<uint8_t *>(mapped);
+    log_info("Initialized persistently-mapped 16 KiB Root CBV ring (handle=0x%llX) for LMB/ULDC support",
+             static_cast<unsigned long long>(res.handle));
+}
+
+void on_destroy_device(reshade::api::device *device) {
+    if (!device) return;
+    if (auto *ring = device->get_private_data<DeviceCbvRing>()) {
+        if (ring->res.handle != 0) {
+            if (ring->mapped) {
+                device->unmap_buffer_region(ring->res);
+                ring->mapped = nullptr;
+            }
+            device->destroy_resource(ring->res);
+            ring->res = {0};
+        }
+        device->destroy_private_data<DeviceCbvRing>();
+    }
+}
+
+uint32_t composite_strip_bits() {
+    uint32_t bits = 0u;
+    if (g_host_no_gradient.load(std::memory_order_relaxed)) bits |= 1u;
+    if (g_host_no_overlay.load(std::memory_order_relaxed))  bits |= 2u;
+    if (g_host_no_vignette.load(std::memory_order_relaxed)) bits |= 4u;
+    return bits;
+}
+
+void bind_renodx_constants(reshade::api::command_list *cmd_list, reshade::api::pipeline_layout layout, uint32_t param_idx, uint8_t kind, bool is_root_cbv) {
+    if (!cmd_list || layout.handle == 0 || param_idx == UINT32_MAX) return;
+
+    if (!is_root_cbv) {
+        RenoDXShaderData data = read_shader_data_lockfree();
+        data.heap_view_slot = g_detected_heap_view_slot.load(std::memory_order_relaxed);
+        const bool hdr_on = g_hdr_applied.load(std::memory_order_relaxed);
+        if (kind == kShaderComposite) {
+            data.ui_nits = g_screen_gradient_strength.load(std::memory_order_relaxed);
+            data.ui_flags = static_cast<float>(composite_strip_bits());
+        } else {
+            if (!hdr_on) data.ui_nits = 0.0f;
+            data.ui_flags = (hdr_on && g_ui_synced_frame.load(std::memory_order_relaxed)) ? 1.0f : 0.0f;
+        }
+        cmd_list->push_constants(reshade::api::shader_stage::pixel, layout, param_idx, 0,
+                                 static_cast<uint32_t>(kShaderDataWords), &data);
+        return;
+    }
+
+    auto *dev = cmd_list->get_device();
+    auto *ring = dev ? dev->get_private_data<DeviceCbvRing>() : nullptr;
+    if (!ring || ring->res.handle == 0 || !ring->mapped) return;
+
+    const uint64_t cur_seq = g_shader_data_seq.load(std::memory_order_acquire) & ~1ULL;
+    const uint32_t cur_hv = g_detected_heap_view_slot.load(std::memory_order_relaxed);
+    const uint32_t cur_strip = composite_strip_bits();
+    const float cur_grad = g_screen_gradient_strength.load(std::memory_order_relaxed);
+    uint32_t cur_grad_bits = 0;
+    std::memcpy(&cur_grad_bits, &cur_grad, sizeof(cur_grad_bits));
+    const bool hdr_on = g_hdr_applied.load(std::memory_order_relaxed);
+    const bool synced = hdr_on && g_ui_synced_frame.load(std::memory_order_relaxed);
+    const uint8_t cur_hdr_sync = (hdr_on ? 1u : 0u) | (synced ? 2u : 0u);
+
+    uint32_t pair = ring->active_pair.load(std::memory_order_acquire);
+    if (ring->last_seq.load(std::memory_order_relaxed) != cur_seq ||
+        ring->last_hv_slot.load(std::memory_order_relaxed) != cur_hv ||
+        ring->last_strip_bits.load(std::memory_order_relaxed) != cur_strip ||
+        ring->last_grad_bits.load(std::memory_order_relaxed) != cur_grad_bits ||
+        ring->last_hdr_sync.load(std::memory_order_relaxed) != cur_hdr_sync) {
+        std::lock_guard<std::mutex> lock(ring->write_mutex);
+        const uint64_t seq2 = g_shader_data_seq.load(std::memory_order_acquire) & ~1ULL;
+        const uint32_t hv2 = g_detected_heap_view_slot.load(std::memory_order_relaxed);
+        const uint32_t strip2 = composite_strip_bits();
+        const float grad2 = g_screen_gradient_strength.load(std::memory_order_relaxed);
+        uint32_t grad_bits2 = 0;
+        std::memcpy(&grad_bits2, &grad2, sizeof(grad_bits2));
+        const bool hdr2 = g_hdr_applied.load(std::memory_order_relaxed);
+        const bool sync2 = hdr2 && g_ui_synced_frame.load(std::memory_order_relaxed);
+        const uint8_t hs2 = (hdr2 ? 1u : 0u) | (sync2 ? 2u : 0u);
+
+        if (ring->last_seq.load(std::memory_order_relaxed) != seq2 ||
+            ring->last_hv_slot.load(std::memory_order_relaxed) != hv2 ||
+            ring->last_strip_bits.load(std::memory_order_relaxed) != strip2 ||
+            ring->last_grad_bits.load(std::memory_order_relaxed) != grad_bits2 ||
+            ring->last_hdr_sync.load(std::memory_order_relaxed) != hs2) {
+            RenoDXShaderData comp_data = read_shader_data_lockfree();
+            comp_data.heap_view_slot = hv2;
+            RenoDXShaderData pq_data = comp_data;
+
+            comp_data.ui_nits = grad2;
+            comp_data.ui_flags = static_cast<float>(strip2);
+
+            if (!hdr2) pq_data.ui_nits = 0.0f;
+            pq_data.ui_flags = sync2 ? 1.0f : 0.0f;
+
+            const uint32_t next_pair = (ring->active_pair.load(std::memory_order_relaxed) + 1u) % kCbvRingPairs;
+            uint8_t *dst_comp = ring->mapped + static_cast<size_t>(next_pair * 2u) * kCbvSlotBytes;
+            uint8_t *dst_pq   = ring->mapped + static_cast<size_t>(next_pair * 2u + 1u) * kCbvSlotBytes;
+            std::memcpy(dst_comp, &comp_data, sizeof(comp_data));
+            std::memcpy(dst_pq, &pq_data, sizeof(pq_data));
+
+            ring->last_seq.store(seq2, std::memory_order_relaxed);
+            ring->last_hv_slot.store(hv2, std::memory_order_relaxed);
+            ring->last_strip_bits.store(strip2, std::memory_order_relaxed);
+            ring->last_grad_bits.store(grad_bits2, std::memory_order_relaxed);
+            ring->last_hdr_sync.store(hs2, std::memory_order_relaxed);
+            ring->active_pair.store(next_pair, std::memory_order_release);
+            pair = next_pair;
+        } else {
+            pair = ring->active_pair.load(std::memory_order_acquire);
+        }
+    }
+
+    const uint64_t offset = static_cast<uint64_t>(pair * 2u + ((kind == kShaderComposite) ? 0u : 1u)) * kCbvSlotBytes;
+    reshade::api::buffer_range br{};
+    br.buffer = ring->res;
+    br.offset = offset;
+    br.size = kCbvSlotBytes;
+
+    reshade::api::descriptor_table_update upd{};
+    upd.binding = 0;
+    upd.array_offset = 0;
+    upd.count = 1;
+    upd.type = reshade::api::descriptor_type::constant_buffer;
+    upd.descriptors = &br;
+
+    tl_in_cbv_override = true;
+    cmd_list->push_descriptors(reshade::api::shader_stage::pixel, layout, param_idx, upd);
+    tl_in_cbv_override = false;
+}
+
 // ---------------------------------------------------------------------------
 // Pre-UI RenoDX Tonemapper (all 12 PS_Composite*) + Final PQ Output (6c948c6e)
+// Supports Classic larp/dilih (t252+t253), LMB 0.6.3 ULDC (space3), and LMB compact t252
 // ---------------------------------------------------------------------------
 bool on_create_pipeline_layout(reshade::api::device *device, uint32_t &param_count, reshade::api::pipeline_layout_param *&params) {
     if (!device || device->get_api() != reshade::api::device_api::d3d12) return false;
@@ -1396,6 +1688,8 @@ bool on_create_pipeline_layout(reshade::api::device *device, uint32_t &param_cou
     uint32_t ps_ud_count = 0;
     bool has_ps_t252 = false;
     bool has_ps_t253 = false;
+    bool has_ps_flat_a = false;
+    bool has_ps_flat_b = false;
     uint32_t ps_other_params = 0;
     uint32_t ps_static_samplers = 0;
     uint32_t est_dwords = 0;
@@ -1404,25 +1698,38 @@ bool on_create_pipeline_layout(reshade::api::device *device, uint32_t &param_cou
         if (bits & kPixelBit) has_pixel_stage = true;
         if (bits & ~kAllowedStages) has_disallowed_stage = true;
     };
-    auto check_ps_binding = [&](reshade::api::descriptor_type dtype, uint32_t reg, uint32_t space, uint32_t count) {
+    auto check_ps_binding = [&](reshade::api::descriptor_type dtype, uint32_t reg, uint32_t space, uint32_t count) -> bool {
         const bool is_srv =
             dtype == reshade::api::descriptor_type::shader_resource_view ||
             dtype == reshade::api::descriptor_type::buffer_shader_resource_view;
+        const bool is_cbv = (dtype == reshade::api::descriptor_type::constant_buffer);
+        if (is_cbv && space == 50u && reg == 13u) {
+            return true; // Host already provides b13/space50 Root CBV (e.g. LMB hdr_join)
+        }
         if (is_srv && space == 1u && count == 1u) {
-            if (reg == 252u) { has_ps_t252 = true; return; }
-            if (reg == 253u) { has_ps_t253 = true; return; }
+            if (reg == 252u) { has_ps_t252 = true; return false; }
+            if (reg == 253u) { has_ps_t253 = true; return false; }
+            if (reg == 255u) { return false; } // SLOT_STRIDES (gfx_canon)
+        }
+        if (is_cbv && space == 3u && count == 1u) {
+            if (reg == 0u) { has_ps_flat_a = true; return false; }
+            if (reg == 1u) { has_ps_flat_b = true; return false; }
+        }
+        if (is_cbv && space == 2u && count == 1u && reg < 4u) {
+            return false; // PROMO_CBV_SPACE (gfx_canon / ULDC)
         }
         ++ps_other_params;
+        return false;
     };
     for (uint32_t i = 0; i < param_count; ++i) {
         const auto &p = params[i];
         if (p.type == reshade::api::pipeline_layout_param_type::push_constants) {
-            if (p.push_constants.dx_register_space == 50) return false; // already injected
+            if (p.push_constants.dx_register_space == 50u) return false; // already injected / host b13 push constants
             check_vis(p.push_constants.visibility);
             if (static_cast<uint32_t>(p.push_constants.visibility) & kPixelBit) {
                 if (p.push_constants.dx_register_index == 0u &&
                     p.push_constants.dx_register_space == 0u &&
-                    p.push_constants.count >= 9u && p.push_constants.count <= 16u) {
+                    p.push_constants.count >= 1u && p.push_constants.count <= 16u) {
                     has_ps_ud = true;
                     ps_ud_count = p.push_constants.count;
                 } else {
@@ -1433,7 +1740,9 @@ bool on_create_pipeline_layout(reshade::api::device *device, uint32_t &param_cou
         } else if (p.type == reshade::api::pipeline_layout_param_type::push_descriptors) {
             check_vis(p.push_descriptors.visibility);
             if (static_cast<uint32_t>(p.push_descriptors.visibility) & kPixelBit) {
-                check_ps_binding(p.push_descriptors.type, p.push_descriptors.dx_register_index, p.push_descriptors.dx_register_space, p.push_descriptors.count);
+                if (check_ps_binding(p.push_descriptors.type, p.push_descriptors.dx_register_index, p.push_descriptors.dx_register_space, p.push_descriptors.count)) {
+                    return false; // host already has b13/space50 Root CBV
+                }
             }
             est_dwords += 2u;
         } else if (p.type == reshade::api::pipeline_layout_param_type::descriptor_table_with_flags ||
@@ -1450,8 +1759,8 @@ bool on_create_pipeline_layout(reshade::api::device *device, uint32_t &param_cou
                     if (static_cast<uint32_t>(r[j].visibility) & kPixelBit) {
                         if (r[j].static_samplers != nullptr) {
                             ps_static_samplers += std::max(1u, r[j].count);
-                        } else {
-                            check_ps_binding(r[j].type, r[j].dx_register_index, r[j].dx_register_space, r[j].count);
+                        } else if (check_ps_binding(r[j].type, r[j].dx_register_index, r[j].dx_register_space, r[j].count)) {
+                            return false; // host already has b13/space50 Root CBV
                         }
                     }
                 }
@@ -1465,7 +1774,9 @@ bool on_create_pipeline_layout(reshade::api::device *device, uint32_t &param_cou
                 for (uint32_t j = 0; j < rc; ++j) {
                     check_vis(r[j].visibility);
                     if (static_cast<uint32_t>(r[j].visibility) & kPixelBit) {
-                        check_ps_binding(r[j].type, r[j].dx_register_index, r[j].dx_register_space, r[j].count);
+                        if (check_ps_binding(r[j].type, r[j].dx_register_index, r[j].dx_register_space, r[j].count)) {
+                            return false;
+                        }
                     }
                 }
             }
@@ -1473,33 +1784,61 @@ bool on_create_pipeline_layout(reshade::api::device *device, uint32_t &param_cou
         }
     }
 
-    // Narrowly match only the exact pixel root-signature shapes shared by:
-    // - PS_Composite* (b0/space0 + t252 + t253 + 3 static samplers)
-    // - 6c948c6e PQ output (b0/space0 + t252 + t253 + 1 static sampler)
-    // - 886e627b HDR UI composite (b0/space0 + t252 + 1 static sampler, no t253)
-    const bool match_comp_or_pq = has_ps_t252 && has_ps_t253 && (ps_static_samplers == 1u || ps_static_samplers == 3u);
-    const bool match_ui_hdr = has_ps_t252 && !has_ps_t253 && (ps_static_samplers == 1u) && (ps_ud_count == 12u) && (param_count <= 7u);
-    if (!has_pixel_stage || has_disallowed_stage ||
-        !has_ps_ud || (!match_comp_or_pq && !match_ui_hdr) ||
-        ps_other_params != 0u ||
-        param_count > 10u ||
-        (est_dwords + static_cast<uint32_t>(kShaderDataWords)) > 64u) {
+    if (!has_pixel_stage || has_disallowed_stage || ps_other_params != 0u) {
         return false;
     }
 
-    tl_layout_params.assign(params, params + param_count);
-    reshade::api::pipeline_layout_param extra{};
-    extra.type = reshade::api::pipeline_layout_param_type::push_constants;
-    extra.push_constants.binding = 0;
-    extra.push_constants.dx_register_index = 13;
-    extra.push_constants.dx_register_space = 50;
-    extra.push_constants.count = static_cast<uint32_t>(kShaderDataWords);
-    extra.push_constants.visibility = reshade::api::shader_stage::pixel;
-    tl_layout_params.push_back(extra);
+    // 1. Classic larp / larp-dilih / LMB 0.6.2 shader-replace (30-DW Push Constants at b13/space50)
+    const bool match_classic_comp_or_pq =
+        has_ps_ud && (ps_ud_count >= 9u && ps_ud_count <= 16u) &&
+        has_ps_t252 && has_ps_t253 && !has_ps_flat_a &&
+        (ps_static_samplers == 1u || ps_static_samplers == 3u) &&
+        param_count <= 10u;
+    const bool match_classic_ui =
+        has_ps_ud && (ps_ud_count == 12u) &&
+        has_ps_t252 && !has_ps_t253 && !has_ps_flat_a &&
+        (ps_static_samplers == 1u) && (param_count <= 7u);
 
-    param_count = static_cast<uint32_t>(tl_layout_params.size());
-    params = tl_layout_params.data();
-    return true;
+    if ((match_classic_comp_or_pq || match_classic_ui) &&
+        (est_dwords + static_cast<uint32_t>(kShaderDataWords)) <= 64u) {
+        tl_layout_params.assign(params, params + param_count);
+        reshade::api::pipeline_layout_param extra{};
+        extra.type = reshade::api::pipeline_layout_param_type::push_constants;
+        extra.push_constants.binding = 0;
+        extra.push_constants.dx_register_index = 13;
+        extra.push_constants.dx_register_space = 50;
+        extra.push_constants.count = static_cast<uint32_t>(kShaderDataWords);
+        extra.push_constants.visibility = reshade::api::shader_stage::pixel;
+        tl_layout_params.push_back(extra);
+
+        param_count = static_cast<uint32_t>(tl_layout_params.size());
+        params = tl_layout_params.data();
+        return true;
+    }
+
+    // 2. LMB 0.6.3 native ULDC (b0/b1 space3 flat tables) or LMB compact t252 + global static samplers:
+    //    Inject a 2-DWORD Root CBV at b13/space50 (fits safely under 64 DWORDs even with 27 static samplers).
+    const bool match_lmb_uldc = has_ps_flat_a && (ps_static_samplers >= 1u);
+    const bool match_lmb_t252 = has_ps_ud && has_ps_t252 && !has_ps_t253 && !has_ps_flat_a && (ps_static_samplers >= 4u);
+    if ((match_lmb_uldc || match_lmb_t252) && param_count <= 48u && (est_dwords + 2u) <= 64u) {
+        tl_layout_params.assign(params, params + param_count);
+        reshade::api::pipeline_layout_param extra{};
+        extra.type = reshade::api::pipeline_layout_param_type::push_descriptors;
+        extra.push_descriptors.binding = 0;
+        extra.push_descriptors.dx_register_index = 13;
+        extra.push_descriptors.dx_register_space = 50;
+        extra.push_descriptors.count = 1;
+        extra.push_descriptors.array_size = 1;
+        extra.push_descriptors.visibility = reshade::api::shader_stage::pixel;
+        extra.push_descriptors.type = reshade::api::descriptor_type::constant_buffer;
+        tl_layout_params.push_back(extra);
+
+        param_count = static_cast<uint32_t>(tl_layout_params.size());
+        params = tl_layout_params.data();
+        return true;
+    }
+
+    return false;
 }
 
 // Inspect finalized `params` directly instead of relying on thread_local state
@@ -1511,57 +1850,100 @@ void on_init_pipeline_layout(reshade::api::device *device, uint32_t param_count,
     uint32_t planes_pc_idx = UINT32_MAX;
     uint32_t planes_pc_words = 0;
     bool planes_has_t0 = false;
-    // larp-dilih >= 1.3 binds t0 + t1 in one SRV range (planes.rs `over` plane for LARP_FUSED_COMPOSITE);
-    // older larp forks bind t0 alone. The planes PS signature match is the real discriminator.
     auto planes_srv_count_ok = [](uint32_t n) { return n >= 1u && n <= 2u; };
+
+    uint32_t b13_param_idx = UINT32_MAX;
+    bool b13_is_cbv = false;
+    bool b13_too_small = false;
+    bool has_ps_flat_a = false;
+    bool has_ps_t252 = false;
+    bool has_ps_t253 = false;
+    uint32_t ps_static_samplers = 0;
+
+    auto inspect_desc = [&](uint32_t idx, reshade::api::shader_stage vis, reshade::api::descriptor_type dtype,
+                            uint32_t reg, uint32_t space, uint32_t count, bool is_push_desc) {
+        if ((static_cast<uint32_t>(vis) & kPixelBit) == 0u) return;
+        if (is_push_desc && dtype == reshade::api::descriptor_type::constant_buffer &&
+            reg == 13u && space == 50u) {
+            b13_param_idx = idx;
+            b13_is_cbv = true;
+            return;
+        }
+        if (dtype == reshade::api::descriptor_type::constant_buffer && space == 3u && reg == 0u) {
+            has_ps_flat_a = true;
+        }
+        if (dtype == reshade::api::descriptor_type::shader_resource_view ||
+            dtype == reshade::api::descriptor_type::buffer_shader_resource_view) {
+            if (space == 1u && reg == 252u) has_ps_t252 = true;
+            else if (space == 1u && reg == 253u) has_ps_t253 = true;
+            else if (space == 0u && reg == 0u && planes_srv_count_ok(count)) planes_has_t0 = true;
+        }
+    };
 
     for (uint32_t i = 0; i < param_count; ++i) {
         const auto &p = params[i];
         if (p.type == reshade::api::pipeline_layout_param_type::push_constants) {
-            if (p.push_constants.dx_register_index == 13 &&
-                p.push_constants.dx_register_space == 50 &&
-                p.push_constants.count >= static_cast<uint32_t>(kShaderDataWords)) {
-                std::unique_lock<std::shared_mutex> lock(g_layout_mutex);
-                g_layout_param_index[layout.handle] = i;
-                return;
-            }
-            if ((static_cast<uint32_t>(p.push_constants.visibility) & kPixelBit) != 0u &&
-                p.push_constants.dx_register_index == 0u &&
-                p.push_constants.dx_register_space == 0u &&
-                p.push_constants.count >= 2u && p.push_constants.count <= 8u) {
+            if (p.push_constants.dx_register_index == 13u &&
+                p.push_constants.dx_register_space == 50u) {
+                if (p.push_constants.count >= static_cast<uint32_t>(kShaderDataWords)) {
+                    b13_param_idx = i;
+                    b13_is_cbv = false;
+                } else {
+                    b13_too_small = true;
+                }
+            } else if ((static_cast<uint32_t>(p.push_constants.visibility) & kPixelBit) != 0u &&
+                       p.push_constants.dx_register_index == 0u &&
+                       p.push_constants.dx_register_space == 0u &&
+                       p.push_constants.count >= 2u && p.push_constants.count <= 8u) {
                 planes_pc_idx = i;
                 planes_pc_words = p.push_constants.count;
             }
         } else if (p.type == reshade::api::pipeline_layout_param_type::push_descriptors) {
-            if ((static_cast<uint32_t>(p.push_descriptors.visibility) & kPixelBit) != 0u &&
-                p.push_descriptors.type == reshade::api::descriptor_type::shader_resource_view &&
-                p.push_descriptors.dx_register_index == 0u && p.push_descriptors.dx_register_space == 0u &&
-                planes_srv_count_ok(p.push_descriptors.count)) {
-                planes_has_t0 = true;
-            }
+            inspect_desc(i, p.push_descriptors.visibility, p.push_descriptors.type,
+                         p.push_descriptors.dx_register_index, p.push_descriptors.dx_register_space,
+                         p.push_descriptors.count, true);
         } else if (p.type == reshade::api::pipeline_layout_param_type::descriptor_table_with_flags ||
                    p.type == reshade::api::pipeline_layout_param_type::push_descriptors_with_ranges_and_flags) {
+            const bool is_push = (p.type == reshade::api::pipeline_layout_param_type::push_descriptors_with_ranges_and_flags);
             const uint32_t rc = p.descriptor_table_with_flags.count;
             const auto *r = p.descriptor_table_with_flags.ranges;
             for (uint32_t j = 0; j < rc && r; ++j) {
-                if ((static_cast<uint32_t>(r[j].visibility) & kPixelBit) != 0u &&
-                    r[j].static_samplers == nullptr &&
-                    r[j].type == reshade::api::descriptor_type::shader_resource_view &&
-                    r[j].dx_register_index == 0u && r[j].dx_register_space == 0u && planes_srv_count_ok(r[j].count)) {
-                    planes_has_t0 = true;
+                if ((static_cast<uint32_t>(r[j].visibility) & kPixelBit) != 0u && r[j].static_samplers != nullptr) {
+                    ps_static_samplers += std::max(1u, r[j].count);
+                } else {
+                    inspect_desc(i, r[j].visibility, r[j].type,
+                                 r[j].dx_register_index, r[j].dx_register_space, r[j].count, is_push);
                 }
             }
-        } else if (p.type == reshade::api::pipeline_layout_param_type::descriptor_table) {
+        } else if (p.type == reshade::api::pipeline_layout_param_type::descriptor_table ||
+                   p.type == reshade::api::pipeline_layout_param_type::push_descriptors_with_ranges) {
+            const bool is_push = (p.type == reshade::api::pipeline_layout_param_type::push_descriptors_with_ranges);
             const uint32_t rc = p.descriptor_table.count;
             const auto *r = p.descriptor_table.ranges;
             for (uint32_t j = 0; j < rc && r; ++j) {
-                if ((static_cast<uint32_t>(r[j].visibility) & kPixelBit) != 0u &&
-                    r[j].type == reshade::api::descriptor_type::shader_resource_view &&
-                    r[j].dx_register_index == 0u && r[j].dx_register_space == 0u && planes_srv_count_ok(r[j].count)) {
-                    planes_has_t0 = true;
-                }
+                inspect_desc(i, r[j].visibility, r[j].type,
+                             r[j].dx_register_index, r[j].dx_register_space, r[j].count, is_push);
             }
         }
+    }
+
+    if (b13_param_idx != UINT32_MAX) {
+        LayoutInfo info{};
+        info.param_index = b13_param_idx;
+        info.is_root_cbv = b13_is_cbv;
+        info.abi = has_ps_flat_a ? kAbiLmbUldc
+                                 : ((has_ps_t252 && !has_ps_t253 && ps_static_samplers >= 4u) ? kAbiLmbT252 : kAbiClassic);
+        std::unique_lock<std::shared_mutex> lock(g_layout_mutex);
+        g_layout_info[layout.handle] = info;
+        return;
+    }
+
+    if (b13_too_small) {
+        if (!g_host_b13_too_small.exchange(true, std::memory_order_relaxed)) {
+            log_warn("Detected host b13/space50 push constants smaller than %zu DWORDs (e.g. built-in hdr_tonemap enabled). Set hdr_tonemap = off and restart to use larp-hdr.",
+                     kShaderDataWords);
+        }
+        return;
     }
 
     if (param_count <= 6u && planes_has_t0 && planes_pc_idx != UINT32_MAX) {
@@ -1573,42 +1955,92 @@ void on_init_pipeline_layout(reshade::api::device *device, uint32_t param_count,
 void on_destroy_pipeline_layout(reshade::api::device *, reshade::api::pipeline_layout layout) {
     if (layout.handle == 0) return;
     std::unique_lock<std::shared_mutex> lock(g_layout_mutex);
-    g_layout_param_index.erase(layout.handle);
+    g_layout_info.erase(layout.handle);
     g_planes_layout_info.erase(layout.handle);
 }
 
-void select_composite_dxil(uint8_t variant_flags, const void *&out_code, size_t &out_size) {
+void select_composite_dxil(uint8_t variant_flags, uint8_t abi, const void *&out_code, size_t &out_size) {
     const uint8_t dm_nmb = variant_flags & 3u;
-    if (variant_flags & 4u) {
-        // MaskedLUTs (+Noise)
-        switch (dm_nmb) {
-            case 1u: out_code = kRenoDxCompMLUTDM;    out_size = sizeof(kRenoDxCompMLUTDM);    break;
-            case 2u: out_code = kRenoDxCompMLUTNMB;   out_size = sizeof(kRenoDxCompMLUTNMB);   break;
-            case 3u: out_code = kRenoDxCompMLUTNMBDM; out_size = sizeof(kRenoDxCompMLUTNMBDM); break;
-            default: out_code = kRenoDxCompMLUT;      out_size = sizeof(kRenoDxCompMLUT);      break;
+#define RDX_PICK_COMP(base) \
+    if (variant_flags & 4u) { \
+        switch (dm_nmb) { \
+            case 1u: out_code = base##MLUTDM;    out_size = sizeof(base##MLUTDM);    break; \
+            case 2u: out_code = base##MLUTNMB;   out_size = sizeof(base##MLUTNMB);   break; \
+            case 3u: out_code = base##MLUTNMBDM; out_size = sizeof(base##MLUTNMBDM); break; \
+            default: out_code = base##MLUT;      out_size = sizeof(base##MLUT);      break; \
+        } \
+    } else if (variant_flags & 8u) { \
+        switch (dm_nmb) { \
+            case 1u: out_code = base##NoiseDM;    out_size = sizeof(base##NoiseDM);    break; \
+            case 2u: out_code = base##NoiseNMB;   out_size = sizeof(base##NoiseNMB);   break; \
+            case 3u: out_code = base##NoiseNMBDM; out_size = sizeof(base##NoiseNMBDM); break; \
+            default: out_code = base##Noise;      out_size = sizeof(base##Noise);      break; \
+        } \
+    } else { \
+        switch (dm_nmb) { \
+            case 1u: out_code = base##DM;    out_size = sizeof(base##DM);    break; \
+            case 2u: out_code = base##NMB;   out_size = sizeof(base##NMB);   break; \
+            case 3u: out_code = base##NMBDM; out_size = sizeof(base##NMBDM); break; \
+            default: out_code = base##Plain; out_size = sizeof(base##Plain); break; \
+        } \
+    }
+    if (abi == kAbiLmbUldc) {
+        if (variant_flags & 4u) {
+            switch (dm_nmb) {
+                case 1u: out_code = kRenoDxCompMLUTDMUldc;    out_size = sizeof(kRenoDxCompMLUTDMUldc);    break;
+                case 2u: out_code = kRenoDxCompMLUTNMBUldc;   out_size = sizeof(kRenoDxCompMLUTNMBUldc);   break;
+                case 3u: out_code = kRenoDxCompMLUTNMBDMUldc; out_size = sizeof(kRenoDxCompMLUTNMBDMUldc); break;
+                default: out_code = kRenoDxCompMLUTUldc;      out_size = sizeof(kRenoDxCompMLUTUldc);      break;
+            }
+        } else if (variant_flags & 8u) {
+            switch (dm_nmb) {
+                case 1u: out_code = kRenoDxCompNoiseDMUldc;    out_size = sizeof(kRenoDxCompNoiseDMUldc);    break;
+                case 2u: out_code = kRenoDxCompNoiseNMBUldc;   out_size = sizeof(kRenoDxCompNoiseNMBUldc);   break;
+                case 3u: out_code = kRenoDxCompNoiseNMBDMUldc; out_size = sizeof(kRenoDxCompNoiseNMBDMUldc); break;
+                default: out_code = kRenoDxCompNoiseUldc;      out_size = sizeof(kRenoDxCompNoiseUldc);      break;
+            }
+        } else {
+            switch (dm_nmb) {
+                case 1u: out_code = kRenoDxCompDMUldc;    out_size = sizeof(kRenoDxCompDMUldc);    break;
+                case 2u: out_code = kRenoDxCompNMBUldc;   out_size = sizeof(kRenoDxCompNMBUldc);   break;
+                case 3u: out_code = kRenoDxCompNMBDMUldc; out_size = sizeof(kRenoDxCompNMBDMUldc); break;
+                default: out_code = kRenoDxCompPlainUldc; out_size = sizeof(kRenoDxCompPlainUldc); break;
+            }
         }
-    } else if (variant_flags & 8u) {
-        // Noise (film grain)
-        switch (dm_nmb) {
-            case 1u: out_code = kRenoDxCompNoiseDM;    out_size = sizeof(kRenoDxCompNoiseDM);    break;
-            case 2u: out_code = kRenoDxCompNoiseNMB;   out_size = sizeof(kRenoDxCompNoiseNMB);   break;
-            case 3u: out_code = kRenoDxCompNoiseNMBDM; out_size = sizeof(kRenoDxCompNoiseNMBDM); break;
-            default: out_code = kRenoDxCompNoise;      out_size = sizeof(kRenoDxCompNoise);      break;
+    } else if (abi == kAbiLmbT252) {
+        if (variant_flags & 4u) {
+            switch (dm_nmb) {
+                case 1u: out_code = kRenoDxCompMLUTDMLmbT252;    out_size = sizeof(kRenoDxCompMLUTDMLmbT252);    break;
+                case 2u: out_code = kRenoDxCompMLUTNMBLmbT252;   out_size = sizeof(kRenoDxCompMLUTNMBLmbT252);   break;
+                case 3u: out_code = kRenoDxCompMLUTNMBDMLmbT252; out_size = sizeof(kRenoDxCompMLUTNMBDMLmbT252); break;
+                default: out_code = kRenoDxCompMLUTLmbT252;      out_size = sizeof(kRenoDxCompMLUTLmbT252);      break;
+            }
+        } else if (variant_flags & 8u) {
+            switch (dm_nmb) {
+                case 1u: out_code = kRenoDxCompNoiseDMLmbT252;    out_size = sizeof(kRenoDxCompNoiseDMLmbT252);    break;
+                case 2u: out_code = kRenoDxCompNoiseNMBLmbT252;   out_size = sizeof(kRenoDxCompNoiseNMBLmbT252);   break;
+                case 3u: out_code = kRenoDxCompNoiseNMBDMLmbT252; out_size = sizeof(kRenoDxCompNoiseNMBDMLmbT252); break;
+                default: out_code = kRenoDxCompNoiseLmbT252;      out_size = sizeof(kRenoDxCompNoiseLmbT252);      break;
+            }
+        } else {
+            switch (dm_nmb) {
+                case 1u: out_code = kRenoDxCompDMLmbT252;    out_size = sizeof(kRenoDxCompDMLmbT252);    break;
+                case 2u: out_code = kRenoDxCompNMBLmbT252;   out_size = sizeof(kRenoDxCompNMBLmbT252);   break;
+                case 3u: out_code = kRenoDxCompNMBDMLmbT252; out_size = sizeof(kRenoDxCompNMBDMLmbT252); break;
+                default: out_code = kRenoDxCompPlainLmbT252; out_size = sizeof(kRenoDxCompPlainLmbT252); break;
+            }
         }
     } else {
-        switch (dm_nmb) {
-            case 1u: out_code = kRenoDxCompDM;    out_size = sizeof(kRenoDxCompDM);    break;
-            case 2u: out_code = kRenoDxCompNMB;   out_size = sizeof(kRenoDxCompNMB);   break;
-            case 3u: out_code = kRenoDxCompNMBDM; out_size = sizeof(kRenoDxCompNMBDM); break;
-            default: out_code = kRenoDxCompPlain; out_size = sizeof(kRenoDxCompPlain); break;
-        }
+        RDX_PICK_COMP(kRenoDxComp)
     }
+#undef RDX_PICK_COMP
 }
 
 bool on_create_pipeline(reshade::api::device *device, reshade::api::pipeline_layout layout, uint32_t subobject_count, const reshade::api::pipeline_subobject *subobjects) {
     tl_replaced_param_index = UINT32_MAX;
     tl_replaced_kind = kShaderComposite;
     tl_replaced_variant = 0;
+    tl_replaced_is_root_cbv = false;
     if (!device || device->get_api() != reshade::api::device_api::d3d12) return false;
     if (g_enable_tonemapper_hook.load(std::memory_order_relaxed) == 0 || !subobjects) return false;
 
@@ -1715,61 +2147,96 @@ bool on_create_pipeline(reshade::api::device *device, reshade::api::pipeline_lay
 
         if (!matched) return false;
 
-        // Also detect host heap_view_slot and host-stripped PostFX passes (NoGrad/NoOverlay/NoVig)
+        // Also detect host heap_view_slot, ABI (Classic vs LMB ULDC vs LMB t252), and host-stripped PostFX passes
+        DxilAnalysis dx_info{};
         if (kind == kShaderPqOutput || kind == kShaderUiHdr || kind == kShaderComposite) {
-            const DxilAnalysis dx = analyze_ps_dxil(shader->code, sz);
-            if (dx.parsed) {
-                if (dx.heap_view_slot != 0u) {
-                    const uint32_t prev = g_detected_heap_view_slot.exchange(dx.heap_view_slot, std::memory_order_relaxed);
-                    if (prev != dx.heap_view_slot) {
+            dx_info = analyze_ps_dxil(shader->code, sz);
+            if (dx_info.parsed) {
+                if (dx_info.heap_view_slot != 0u) {
+                    const uint32_t prev = g_detected_heap_view_slot.exchange(dx_info.heap_view_slot, std::memory_order_relaxed);
+                    if (prev != dx_info.heap_view_slot) {
                         log_info("Auto-detected host heap_view_slot=%u from %s shader (was %u)",
-                                 dx.heap_view_slot,
+                                 dx_info.heap_view_slot,
                                  kind == kShaderPqOutput ? "PQ" : (kind == kShaderUiHdr ? "UI" : "Composite"),
                                  prev);
                     }
                 }
-                if (kind == kShaderComposite && dx.has_comp_sig) {
-                    if (!dx.has_grad_const && !g_host_no_gradient.exchange(true, std::memory_order_relaxed)) {
+                if (kind == kShaderComposite && dx_info.has_comp_sig) {
+                    if (!dx_info.has_grad_const && !g_host_no_gradient.exchange(true, std::memory_order_relaxed)) {
                         log_info("Auto-detected host LARP_NO_SCREEN_GRADIENT in PS_Composite; preserving screen-gradient strip.");
                     }
-                    if (!dx.has_overlay_const && !g_host_no_overlay.exchange(true, std::memory_order_relaxed)) {
+                    if (!dx_info.has_overlay_const && !g_host_no_overlay.exchange(true, std::memory_order_relaxed)) {
                         log_info("Auto-detected host LARP_NO_SCREEN_OVERLAY in PS_Composite; preserving screen-overlay strip.");
                     }
-                    if (!dx.has_vig_const && !g_host_no_vignette.exchange(true, std::memory_order_relaxed)) {
+                    if (!dx_info.has_vig_const && !g_host_no_vignette.exchange(true, std::memory_order_relaxed)) {
                         log_info("Auto-detected host LARP_NO_VIGNETTE in PS_Composite; preserving vignette strip.");
                     }
                 }
             }
         }
 
-        uint32_t param_idx = UINT32_MAX;
+        LayoutInfo linfo{};
         {
             std::shared_lock<std::shared_mutex> lock(g_layout_mutex);
-            auto it = g_layout_param_index.find(layout.handle);
-            if (it != g_layout_param_index.end()) param_idx = it->second;
+            auto it = g_layout_info.find(layout.handle);
+            if (it != g_layout_info.end()) linfo = it->second;
         }
-        if (param_idx == UINT32_MAX) {
+        if (linfo.param_index == UINT32_MAX) {
             const char *kname = (kind == kShaderPqOutput) ? "PQ-output" : ((kind == kShaderUiHdr) ? "HDR-UI" : "PS_Composite");
-            log_warn("Matched %s pixel shader (size=%zu), but its root signature lacks b13/space50; skipping.", kname, sz);
+            log_warn("Matched %s pixel shader (size=%zu), but its root signature lacks compatible b13/space50; skipping.", kname, sz);
             return false;
         }
 
+        // Determine exact replacement ABI from the incoming shader's own PSV0 resource bindings
+        uint8_t abi = linfo.abi;
+        if (dx_info.parsed) {
+            if (kind == kShaderComposite) {
+                if (dx_info.has_space3_a && dx_info.has_space3_b) abi = kAbiLmbUldc;
+                else if (dx_info.has_t252 && !dx_info.has_t253 && dx_info.has_global_samplers) abi = kAbiLmbT252;
+                else abi = kAbiClassic;
+            } else {
+                if (dx_info.has_space3_a) abi = kAbiLmbUldc;
+                else if (dx_info.has_t252 && !dx_info.has_t253 && dx_info.has_global_samplers) abi = kAbiLmbT252;
+                else abi = kAbiClassic;
+            }
+        }
+        if (abi != kAbiClassic) {
+            g_active_abi.store(abi, std::memory_order_relaxed);
+        }
+
         if (kind == kShaderPqOutput) {
-            shader->code = kRenoDxPq6c94;
-            shader->code_size = sizeof(kRenoDxPq6c94);
+            if (abi == kAbiLmbUldc) {
+                shader->code = kRenoDxPq6c94Uldc;
+                shader->code_size = sizeof(kRenoDxPq6c94Uldc);
+            } else if (abi == kAbiLmbT252) {
+                shader->code = kRenoDxPq6c94LmbT252;
+                shader->code_size = sizeof(kRenoDxPq6c94LmbT252);
+            } else {
+                shader->code = kRenoDxPq6c94;
+                shader->code_size = sizeof(kRenoDxPq6c94);
+            }
         } else if (kind == kShaderUiHdr) {
-            shader->code = kRenoDxUi886e;
-            shader->code_size = sizeof(kRenoDxUi886e);
+            if (abi == kAbiLmbUldc) {
+                shader->code = kRenoDxUi886eUldc;
+                shader->code_size = sizeof(kRenoDxUi886eUldc);
+            } else if (abi == kAbiLmbT252) {
+                shader->code = kRenoDxUi886eLmbT252;
+                shader->code_size = sizeof(kRenoDxUi886eLmbT252);
+            } else {
+                shader->code = kRenoDxUi886e;
+                shader->code_size = sizeof(kRenoDxUi886e);
+            }
         } else {
             const void *rep_code = nullptr;
             size_t rep_size = 0;
-            select_composite_dxil(variant_flags, rep_code, rep_size);
+            select_composite_dxil(variant_flags, abi, rep_code, rep_size);
             shader->code = rep_code;
             shader->code_size = rep_size;
         }
-        tl_replaced_param_index = param_idx;
+        tl_replaced_param_index = linfo.param_index;
         tl_replaced_kind = kind;
         tl_replaced_variant = variant_flags;
+        tl_replaced_is_root_cbv = linfo.is_root_cbv;
         return true;
     }
     return false;
@@ -1781,6 +2248,7 @@ void on_init_pipeline(reshade::api::device *device, reshade::api::pipeline_layou
         const uint8_t kind = tl_replaced_kind;
         const uint8_t variant = tl_replaced_variant;
         const uint32_t param_idx = tl_replaced_param_index;
+        const bool is_root_cbv = tl_replaced_is_root_cbv;
         bool stored = false;
         {
             std::lock_guard<std::mutex> lock(g_pso_write_mutex);
@@ -1799,6 +2267,7 @@ void on_init_pipeline(reshade::api::device *device, reshade::api::pipeline_layou
                 g_renodx_psos[slot].kind.store(kind, std::memory_order_relaxed);
                 g_renodx_psos[slot].pw_word.store(1u, std::memory_order_relaxed);
                 g_renodx_psos[slot].flags_word.store(2u, std::memory_order_relaxed);
+                g_renodx_psos[slot].is_root_cbv.store(is_root_cbv ? 1u : 0u, std::memory_order_relaxed);
                 g_renodx_psos[slot].pipeline_handle.store(pipeline.handle, std::memory_order_release);
                 if (slot == hw) {
                     g_renodx_pso_highwater.store(hw + 1, std::memory_order_release);
@@ -1817,9 +2286,10 @@ void on_init_pipeline(reshade::api::device *device, reshade::api::pipeline_layou
             const char *kdesc = (kind == kShaderPqOutput)
                                     ? "PQ output & cb1 fix"
                                     : ((kind == kShaderUiHdr) ? "HDR UI brightness hook" : "pre-UI tonemapper");
-            log_info("Injected RenoDX %s (variant=%u) into PSO (handle=0x%llX, root_param=%u)",
+            log_info("Injected RenoDX %s (variant=%u, %s) into PSO (handle=0x%llX, root_param=%u)",
                      kdesc,
                      static_cast<unsigned>(variant),
+                     is_root_cbv ? "RootCBV" : "PushConst",
                      static_cast<unsigned long long>(pipeline.handle),
                      param_idx);
         } else {
@@ -1871,6 +2341,7 @@ void on_init_pipeline(reshade::api::device *device, reshade::api::pipeline_layou
                         g_renodx_psos[slot].kind.store(pkind, std::memory_order_relaxed);
                         g_renodx_psos[slot].pw_word.store(pw_word, std::memory_order_relaxed);
                         g_renodx_psos[slot].flags_word.store(flags_word, std::memory_order_relaxed);
+                        g_renodx_psos[slot].is_root_cbv.store(0u, std::memory_order_relaxed);
                         g_renodx_psos[slot].pipeline_handle.store(pipeline.handle, std::memory_order_release);
                         if (slot == hw) {
                             g_renodx_pso_highwater.store(hw + 1, std::memory_order_release);
@@ -1893,6 +2364,7 @@ void on_init_pipeline(reshade::api::device *device, reshade::api::pipeline_layou
     tl_replaced_param_index = UINT32_MAX;
     tl_replaced_kind = kShaderComposite;
     tl_replaced_variant = 0;
+    tl_replaced_is_root_cbv = false;
 }
 
 void on_destroy_pipeline(reshade::api::device *, reshade::api::pipeline pipeline) {
@@ -1948,6 +2420,7 @@ void on_reset_command_list(reshade::api::command_list *cmd_list) {
         st->active = false;
         st->layout_handle = 0;
         st->param_index = UINT32_MAX;
+        st->is_root_cbv = false;
     }
 }
 
@@ -1970,6 +2443,7 @@ void on_bind_pipeline(reshade::api::command_list *cmd_list, reshade::api::pipeli
             const reshade::api::pipeline_layout layout = {g_renodx_psos[i].layout_handle.load(std::memory_order_relaxed)};
             const uint32_t param_idx = g_renodx_psos[i].param_index.load(std::memory_order_relaxed);
             const uint8_t kind = g_renodx_psos[i].kind.load(std::memory_order_relaxed);
+            const bool is_root_cbv = (g_renodx_psos[i].is_root_cbv.load(std::memory_order_relaxed) != 0u);
             if (cmd_list && layout.handle != 0 && param_idx != UINT32_MAX) {
                 if (kind == kShaderLarpPlanesUi || kind == kShaderLarpPlanesBase) {
                     if (st) {
@@ -1978,26 +2452,17 @@ void on_bind_pipeline(reshade::api::command_list *cmd_list, reshade::api::pipeli
                         st->kind = kind;
                         st->pw_word = g_renodx_psos[i].pw_word.load(std::memory_order_relaxed);
                         st->flags_word = g_renodx_psos[i].flags_word.load(std::memory_order_relaxed);
+                        st->is_root_cbv = false;
                         st->active = true;
                     }
                     return;
                 }
-                RenoDXShaderData data = read_shader_data_lockfree();
-                data.heap_view_slot = g_detected_heap_view_slot.load(std::memory_order_relaxed);
-                const bool hdr_on = g_hdr_applied.load(std::memory_order_relaxed);
-                if (kind == kShaderComposite) {
-                    data.ui_nits = g_screen_gradient_strength.load(std::memory_order_relaxed);
-                    data.ui_flags = composite_strip_flags_float();
-                } else {
-                    if (!hdr_on) data.ui_nits = 0.0f;
-                    data.ui_flags = (hdr_on && g_ui_synced_frame.load(std::memory_order_relaxed)) ? 1.0f : 0.0f;
-                }
-                cmd_list->push_constants(reshade::api::shader_stage::pixel, layout, param_idx, 0,
-                                         static_cast<uint32_t>(kShaderDataWords), &data);
+                bind_renodx_constants(cmd_list, layout, param_idx, kind, is_root_cbv);
                 if (st) {
                     st->layout_handle = layout.handle;
                     st->param_index = param_idx;
                     st->kind = kind;
+                    st->is_root_cbv = is_root_cbv;
                     st->active = true;
                 }
                 if (kind == kShaderPqOutput) {
@@ -2078,19 +2543,38 @@ void on_push_constants(reshade::api::command_list *cmd_list, reshade::api::shade
     }
 
     if (st->layout_handle == layout.handle && layout_param != st->param_index) {
-        RenoDXShaderData data = read_shader_data_lockfree();
-        data.heap_view_slot = g_detected_heap_view_slot.load(std::memory_order_relaxed);
-        const bool hdr_on = g_hdr_applied.load(std::memory_order_relaxed);
-        if (st->kind == kShaderComposite) {
-            data.ui_nits = g_screen_gradient_strength.load(std::memory_order_relaxed);
-            data.ui_flags = composite_strip_flags_float();
-        } else {
-            if (!hdr_on) data.ui_nits = 0.0f;
-            data.ui_flags = (hdr_on && g_ui_synced_frame.load(std::memory_order_relaxed)) ? 1.0f : 0.0f;
-        }
-        cmd_list->push_constants(reshade::api::shader_stage::pixel, layout, st->param_index, 0,
-                                 static_cast<uint32_t>(kShaderDataWords), &data);
+        bind_renodx_constants(cmd_list, layout, st->param_index, st->kind, st->is_root_cbv);
     }
+}
+
+void on_push_descriptors(reshade::api::command_list *cmd_list, reshade::api::shader_stage stages, reshade::api::pipeline_layout layout, uint32_t layout_param, const reshade::api::descriptor_table_update &) {
+    if (!cmd_list || tl_in_cbv_override) return;
+    if ((stages & reshade::api::shader_stage::pixel) == static_cast<reshade::api::shader_stage>(0)) return;
+    auto *st = cmd_list->get_private_data<ActiveCmdPso>();
+    if (!st || !st->active || !st->is_root_cbv) return;
+    if (st->kind == kShaderLarpPlanesUi || st->kind == kShaderLarpPlanesBase) return;
+    if (st->layout_handle == layout.handle && layout_param == st->param_index) {
+        // Host (e.g. LMB hdr_join) just bound its own b13/space50 Root CBV; immediately override with RenoDX's CBV.
+        bind_renodx_constants(cmd_list, layout, st->param_index, st->kind, true);
+    }
+}
+
+bool on_draw(reshade::api::command_list *cmd_list, uint32_t, uint32_t, uint32_t, uint32_t) {
+    auto *st = cmd_list ? cmd_list->get_private_data<ActiveCmdPso>() : nullptr;
+    if (st && st->active && st->is_root_cbv &&
+        st->kind != kShaderLarpPlanesUi && st->kind != kShaderLarpPlanesBase) {
+        bind_renodx_constants(cmd_list, {st->layout_handle}, st->param_index, st->kind, true);
+    }
+    return false;
+}
+
+bool on_draw_indexed(reshade::api::command_list *cmd_list, uint32_t, uint32_t, uint32_t, int32_t, uint32_t) {
+    auto *st = cmd_list ? cmd_list->get_private_data<ActiveCmdPso>() : nullptr;
+    if (st && st->active && st->is_root_cbv &&
+        st->kind != kShaderLarpPlanesUi && st->kind != kShaderLarpPlanesBase) {
+        bind_renodx_constants(cmd_list, {st->layout_handle}, st->param_index, st->kind, true);
+    }
+    return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -2199,7 +2683,7 @@ void draw_renodx_overlay(reshade::api::effect_runtime *) {
     const bool ui_synced = g_hdr_applied.load(std::memory_order_relaxed) && pq_psos > 0u && (ui_psos > 0u || planes_ui_draws > 0u);
 
     // Status Banner
-    ImGui::Text("RenoDX HDR v1.3.0 (larp-hdr.addon64)");
+    ImGui::Text("RenoDX HDR v1.4.0 (larp-hdr.addon64)");
     ImGui::Separator();
 
     if (sc_cs == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 || sc_cs == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709) {
@@ -2224,13 +2708,20 @@ void draw_renodx_overlay(reshade::api::effect_runtime *) {
                       host_no_ovl ? " NoOverlay" : "");
     }
 
+    const uint8_t active_abi = g_active_abi.load(std::memory_order_relaxed);
+    const char *abi_tag = (active_abi == kAbiLmbUldc) ? " [LMB ULDC]" : ((active_abi == kAbiLmbT252) ? " [LMB]" : "");
+    if (g_host_b13_too_small.load(std::memory_order_relaxed)) {
+        ImGui::TextColored(ImVec4(1.00f, 0.35f, 0.25f, 1.0f),
+                           "WARNING: Host built-in hdr_tonemap is active (<30 DW) - set hdr_tonemap = off & restart!");
+    }
+
     if (comp_draws > 0) {
         ImGui::TextColored(ImVec4(0.30f, 0.95f, 0.45f, 1.0f),
-                           "Pre-UI Composite Hook (all 12 variants): ACTIVE (%u PSOs, %llu binds)%s",
-                           comp_psos, static_cast<unsigned long long>(comp_draws), strip_tag);
+                           "Pre-UI Composite Hook (all 12 variants): ACTIVE (%u PSOs, %llu binds)%s%s",
+                           comp_psos, static_cast<unsigned long long>(comp_draws), abi_tag, strip_tag);
     } else if (comp_psos > 0) {
         ImGui::TextColored(ImVec4(0.95f, 0.85f, 0.30f, 1.0f),
-                           "Pre-UI Composite Hook: Loaded (%u PSOs, waiting for scene draw)", comp_psos);
+                           "Pre-UI Composite Hook: Loaded (%u PSOs, waiting for scene draw)%s", comp_psos, abi_tag);
     } else {
         ImGui::TextColored(ImVec4(1.00f, 0.55f, 0.35f, 1.0f),
                            "Pre-UI Composite Hook: Not matched yet (loading)");
@@ -2601,9 +3092,11 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
         case DLL_PROCESS_ATTACH:
             if (!reshade::register_addon(hinst)) return FALSE;
             load_config();
-            log_info("Loaded larp-hdr RenoDX v1.3.0 (mode=%d, tm_hook=%d, tm_type=%d)",
+            log_info("Loaded larp-hdr RenoDX v1.4.0 (mode=%d, tm_hook=%d, tm_type=%d)",
                      g_cfg.mode, g_cfg.enable_tonemapper_hook, g_cfg.tone_map_type);
             install_larp_hdr_hook();
+            reshade::register_event<reshade::addon_event::init_device>(on_init_device);
+            reshade::register_event<reshade::addon_event::destroy_device>(on_destroy_device);
             reshade::register_event<reshade::addon_event::init_swapchain>(on_init_swapchain);
             reshade::register_event<reshade::addon_event::present>(on_present);
             reshade::register_event<reshade::addon_event::create_pipeline_layout>(on_create_pipeline_layout);
@@ -2616,6 +3109,9 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
             reshade::register_event<reshade::addon_event::destroy_command_list>(on_destroy_command_list);
             reshade::register_event<reshade::addon_event::bind_pipeline>(on_bind_pipeline);
             reshade::register_event<reshade::addon_event::push_constants>(on_push_constants);
+            reshade::register_event<reshade::addon_event::push_descriptors>(on_push_descriptors);
+            reshade::register_event<reshade::addon_event::draw>(on_draw);
+            reshade::register_event<reshade::addon_event::draw_indexed>(on_draw_indexed);
             reshade::register_event<reshade::addon_event::reset_command_list>(on_reset_command_list);
             reshade::register_overlay("RenoDX", draw_renodx_overlay);
             reshade::register_overlay(nullptr, draw_renodx_overlay);
@@ -2624,6 +3120,9 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
             reshade::unregister_overlay("RenoDX", draw_renodx_overlay);
             reshade::unregister_overlay(nullptr, draw_renodx_overlay);
             reshade::unregister_event<reshade::addon_event::reset_command_list>(on_reset_command_list);
+            reshade::unregister_event<reshade::addon_event::draw_indexed>(on_draw_indexed);
+            reshade::unregister_event<reshade::addon_event::draw>(on_draw);
+            reshade::unregister_event<reshade::addon_event::push_descriptors>(on_push_descriptors);
             reshade::unregister_event<reshade::addon_event::push_constants>(on_push_constants);
             reshade::unregister_event<reshade::addon_event::bind_pipeline>(on_bind_pipeline);
             reshade::unregister_event<reshade::addon_event::destroy_command_list>(on_destroy_command_list);
@@ -2636,6 +3135,8 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
             reshade::unregister_event<reshade::addon_event::create_pipeline_layout>(on_create_pipeline_layout);
             reshade::unregister_event<reshade::addon_event::present>(on_present);
             reshade::unregister_event<reshade::addon_event::init_swapchain>(on_init_swapchain);
+            reshade::unregister_event<reshade::addon_event::destroy_device>(on_destroy_device);
+            reshade::unregister_event<reshade::addon_event::init_device>(on_init_device);
             remove_larp_hdr_hook();
             reshade::unregister_addon(hinst);
             break;

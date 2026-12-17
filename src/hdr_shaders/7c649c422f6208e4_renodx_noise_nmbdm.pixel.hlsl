@@ -1568,8 +1568,42 @@ void frag_main()
 
             if (rdx_tm == 0)
             {
-                // Vanilla+ mode: preserves native LUT2 curve + OKLab grading + exact peak clamp
-                float3 rdx_norm = rdx_apply_user_grading(rdx_vanilla, rdx_peak_ratio);
+                // Vanilla+ mode: preserves native LUT2 curve & colors (0..45% of LUT2 peak bit-exact)
+                // while smoothly adapting only the upper highlight shoulder to rdx_peak_ratio so boot
+                // LUT2 peak mismatches (e.g. 1000-nit boot LUT2 on a 1300-nit display) reach exact peak
+                // without manual slider fiddling or hue/chroma shifts. Idempotent when LUT2 matches peak.
+                float3 rdx_v = rdx_vanilla;
+                float rdx_lut_peak_v = rdx_luma(rdx_sanitize(heap_tex3d(rdx_lut_slot).SampleLevel(_13, float3(1.0f, 1.0f, 1.0f), 0.0f).xyz)) / max(rdx_base_pw, 1e-4f);
+                if (rdx_lut_peak_v > 1.6f)
+                {
+                    float y_v0 = rdx_luma(rdx_v);
+                    if (y_v0 > 1e-5f)
+                    {
+                        float y_v1 = y_v0;
+                        if (rdx_peak_ratio > rdx_lut_peak_v + 0.05f)
+                        {
+                            float sh = max(rdx_lut_peak_v * 0.45f, 1.0f);
+                            if (y_v0 > sh)
+                            {
+                                float t = saturate((y_v0 - sh) / max(rdx_lut_peak_v - sh, 1e-4f));
+                                y_v1 = y_v0 + (rdx_peak_ratio - rdx_lut_peak_v) * (t * t);
+                            }
+                        }
+                        else if (rdx_peak_ratio < rdx_lut_peak_v - 0.05f)
+                        {
+                            float sh = max(rdx_peak_ratio * 0.50f, 0.50f);
+                            if (y_v0 > sh)
+                            {
+                                float d = max(rdx_peak_ratio - sh, 1e-4f);
+                                float u = (y_v0 - sh) / d;
+                                float w = max((rdx_lut_peak_v - sh) / d, 1.001f);
+                                y_v1 = sh + d * min((u * (1.0f + u / (w * w))) / (1.0f + u), 1.0f);
+                            }
+                        }
+                        rdx_v *= (y_v1 / y_v0);
+                    }
+                }
+                float3 rdx_norm = rdx_apply_user_grading(rdx_v, rdx_peak_ratio);
                 if (rdx_blowout > 0.001f)
                 {
                     float y_v = max(rdx_luma(rdx_norm), 0.0f);

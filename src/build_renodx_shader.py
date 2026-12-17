@@ -882,8 +882,42 @@ def build_composite_variant(has_dm: bool, has_nmb: bool, has_mlut: bool, has_noi
 
             if (rdx_tm == 0)
             {
-                // Vanilla+ mode: preserves native LUT2 curve + OKLab grading + exact peak clamp
-                float3 rdx_norm = rdx_apply_user_grading(rdx_vanilla, rdx_peak_ratio);
+                // Vanilla+ mode: preserves native LUT2 curve & colors (0..45% of LUT2 peak bit-exact)
+                // while smoothly adapting only the upper highlight shoulder to rdx_peak_ratio so boot
+                // LUT2 peak mismatches (e.g. 1000-nit boot LUT2 on a 1300-nit display) reach exact peak
+                // without manual slider fiddling or hue/chroma shifts. Idempotent when LUT2 matches peak.
+                float3 rdx_v = rdx_vanilla;
+                float rdx_lut_peak_v = rdx_luma(rdx_sanitize(heap_tex3d(rdx_lut_slot).SampleLevel(_13, float3(1.0f, 1.0f, 1.0f), 0.0f).xyz)) / max(rdx_base_pw, 1e-4f);
+                if (rdx_lut_peak_v > 1.6f)
+                {
+                    float y_v0 = rdx_luma(rdx_v);
+                    if (y_v0 > 1e-5f)
+                    {
+                        float y_v1 = y_v0;
+                        if (rdx_peak_ratio > rdx_lut_peak_v + 0.05f)
+                        {
+                            float sh = max(rdx_lut_peak_v * 0.45f, 1.0f);
+                            if (y_v0 > sh)
+                            {
+                                float t = saturate((y_v0 - sh) / max(rdx_lut_peak_v - sh, 1e-4f));
+                                y_v1 = y_v0 + (rdx_peak_ratio - rdx_lut_peak_v) * (t * t);
+                            }
+                        }
+                        else if (rdx_peak_ratio < rdx_lut_peak_v - 0.05f)
+                        {
+                            float sh = max(rdx_peak_ratio * 0.50f, 0.50f);
+                            if (y_v0 > sh)
+                            {
+                                float d = max(rdx_peak_ratio - sh, 1e-4f);
+                                float u = (y_v0 - sh) / d;
+                                float w = max((rdx_lut_peak_v - sh) / d, 1.001f);
+                                y_v1 = sh + d * min((u * (1.0f + u / (w * w))) / (1.0f + u), 1.0f);
+                            }
+                        }
+                        rdx_v *= (y_v1 / y_v0);
+                    }
+                }
+                float3 rdx_norm = rdx_apply_user_grading(rdx_v, rdx_peak_ratio);
                 if (rdx_blowout > 0.001f)
                 {
                     float y_v = max(rdx_luma(rdx_norm), 0.0f);
@@ -1471,6 +1505,167 @@ float4 main(PSInput input) : SV_Target0
 """
 
 
+def transform_composite_abi(src: str, abi: str) -> str:
+    """Transform a Classic PS_Composite HLSL shader to LMB ULDC (space3) or LMB Compact t252 ABI."""
+    assert abi in ("uldc", "lmb_t252")
+    # Global static sampler bank mapping (TITLE_SAMPLERS in LMB 0.6.3):
+    #   classic _12 (s0, point)     -> s2
+    #   classic _13 (s1, bilinear)  -> s3
+    #   classic _14 (s2, trilinear) -> s0
+    for old_s, new_s in [
+        ("SamplerState _12 : register(s0, space0);", "SamplerState _12 : register(s2, space0);"),
+        ("SamplerState _13 : register(s1, space0);", "SamplerState _13 : register(s3, space0);"),
+        ("SamplerState _14 : register(s2, space0);", "SamplerState _14 : register(s0, space0);"),
+    ]:
+        assert old_s in src, f"sampler anchor missing: {old_s}"
+        src = src.replace(old_s, new_s, 1)
+
+    # Remove t253 (_10) and unpack raw buffer shifts directly from bits [30:29] of the table word
+    assert "ByteAddressBuffer _10 : register(t253, space1);" in src
+    src = src.replace("ByteAddressBuffer _10 : register(t253, space1);   // per slot, the raw view's shift\n", "", 1)
+    src = re.sub(r"_10\.Load\(min\((\w+), 2097151u\) << 2u\)", r"((\1 >> 27u) & 12u)", src)
+    assert "_10." not in src, "untransformed _10 reference remains"
+
+    if abi == "uldc":
+        # Replace UserData + t252 with space3 flat-table Root CBVs (b0=Table A, b1=Table B)
+        ud_line = "cbuffer UserData : register(b0, space0) { uint4 ud[3]; };   // ud[2].x table A (dword 8), .y table B (dword 9)"
+        assert ud_line in src
+        src = src.replace(
+            ud_line,
+            "cbuffer FlatTableA : register(b0, space3) { uint4 rdx_flatA[4096]; };\n"
+            "cbuffer FlatTableB : register(b1, space3) { uint4 rdx_flatB[4096]; };\n"
+            "uint rdx_loadA(uint byte_off) { uint e = byte_off >> 5u; return rdx_flatA[e >> 2u][e & 3u]; }\n"
+            "uint rdx_loadB(uint byte_off) { uint e = byte_off >> 5u; return rdx_flatB[e >> 2u][e & 3u]; }",
+            1,
+        )
+        assert "ByteAddressBuffer _9 : register(t252, space1);" in src
+        src = src.replace("ByteAddressBuffer _9 : register(t252, space1);    // the tables' lists of view slots\n", "", 1)
+
+        # Replace precomputed table offset vars and direct _9.Load calls
+        for old_v in [
+            "    uint4 _498 = ud[2];\n",
+            "    uint _499 = _498.y;\n",
+            "    uint _502 = ((_499 >> 5u) << 2u);\n",
+            "    uint _515 = _498.x;\n",
+            "    uint _523 = (((_499 + 128u) >> 5u) << 2u);\n",
+            "    uint _527 = (((_515 + 672u) >> 5u) << 2u);\n",
+            "    uint _531 = (((_515 + 192u) >> 5u) << 2u);\n",
+            "        uint _1707 = (((_499 + 448u) >> 5u) << 2u);\n",
+            "            uint _2875 = (((_499 + 704u) >> 5u) << 2u);\n",
+            "        uint _3095 = (((_499 + 96u) >> 5u) << 2u);\n",
+        ]:
+            assert old_v in src, f"table var missing: {old_v!r}"
+            src = src.replace(old_v, "", 1)
+
+        for old_l, new_l in [
+            ("_9.Load(_502)", "rdx_loadB(0u)"),
+            ("_9.Load(_523)", "rdx_loadB(128u)"),
+            ("_9.Load(_527)", "rdx_loadA(672u)"),
+            ("_9.Load(_531)", "rdx_loadA(192u)"),
+            ("_9.Load(_1707)", "rdx_loadB(448u)"),
+            ("_9.Load(_2875)", "rdx_loadB(704u)"),
+            ("_9.Load(_3095)", "rdx_loadB(96u)"),
+        ]:
+            src = src.replace(old_l, new_l)
+
+        src = re.sub(r"_9\.Load\(\(\(_499 \+ ([^)]+)\) >> 5u\) << 2u\)", r"rdx_loadB(\1)", src)
+        src = re.sub(r"_9\.Load\(\(\(_515 \+ ([^)]+)\) >> 5u\) << 2u\)", r"rdx_loadA(\1)", src)
+        assert "_9." not in src, "untransformed _9 reference remains in uldc"
+        assert "ud[" not in src, "untransformed ud[] remains in uldc"
+    else:
+        # LMB compact t252 (used by Plain 7c649c42 & NMB 6318f669 in LMB 0.6.3):
+        # ud[0].x = tblB, ud[0].y = USER_ZERO, ud[0].z = tblA
+        ud_line = "cbuffer UserData : register(b0, space0) { uint4 ud[3]; };   // ud[2].x table A (dword 8), .y table B (dword 9)"
+        assert ud_line in src
+        src = src.replace(
+            ud_line,
+            "cbuffer UserData : register(b0, space0) { uint4 ud[1]; };   // LMB compact: ud[0].x=tblB, ud[0].z=tblA",
+            1,
+        )
+        old_ud = (
+            "    uint4 _498 = ud[2];\n"
+            "    uint rdx_hv_slot = (rdx_heap_view_slot > 0u) ? rdx_heap_view_slot : 606783u;\n"
+            "    uint _499 = _498.y;\n"
+            "    uint _502 = ((_499 >> 5u) << 2u);\n"
+            "    uint _515 = _498.x;"
+        )
+        new_ud = (
+            "    uint4 _498 = ud[0];\n"
+            "    uint rdx_hv_slot = (rdx_heap_view_slot > 0u) ? rdx_heap_view_slot : 606783u;\n"
+            "    uint _499 = _498.x;\n"
+            "    uint _502 = ((_499 >> 5u) << 2u);\n"
+            "    uint _515 = _498.z;"
+        )
+        assert old_ud in src, "compact t252 ud anchor missing"
+        src = src.replace(old_ud, new_ud, 1)
+
+    # Mask packed-shift bits [30:29] off every table slot before clamping to 999999u
+    src = re.sub(r"min\(([^,;]+?), 999999u\)", r"min((\1) & 0x1FFFFFFFu, 999999u)", src)
+    return src
+
+
+def transform_pq_abi(src: str, abi: str) -> str:
+    assert abi in ("uldc", "lmb_t252")
+    src = src.replace("SamplerState _s0 : register(s0, space0);", "SamplerState _s0 : register(s2, space0);", 1)
+    src = src.replace("ByteAddressBuffer _t253 : register(t253, space1);\n", "", 1)
+    src = src.replace(
+        "uint cb0_shift = _t253.Load(min(min(cb0_w, 2097151u) << 2u, 2147483584u));",
+        "uint cb0_shift = (cb0_w >> 27u) & 12u;",
+        1,
+    )
+    if abi == "uldc":
+        src = src.replace(
+            "cbuffer UserData : register(b0, space0) { uint4 ud[3]; };\n"
+            "ByteAddressBuffer _t252 : register(t252, space1);\n",
+            "cbuffer FlatTableA : register(b0, space3) { uint4 rdx_flatA[4096]; };\n",
+            1,
+        )
+        src = src.replace("    uint tblA = ud[2].x;\n", "", 1)
+        src = src.replace("_t252.Load(min(((tblA + 64u) >> 5u) << 2u, 2147483584u))", "rdx_flatA[0].z", 1)
+        src = src.replace("_t252.Load(min(((tblA + 96u) >> 5u) << 2u, 2147483584u))", "rdx_flatA[0].w", 1)
+        src = src.replace("_t252.Load(min((tblA >> 5u) << 2u, 2147483584u))", "rdx_flatA[0].x", 1)
+        src = src.replace("_t252.Load(min(((tblA + 128u) >> 5u) << 2u, 2147483584u))", "rdx_flatA[1].x", 1)
+        src = src.replace("_t252.Load(min(((tblA + 32u) >> 5u) << 2u, 2147483584u))", "rdx_flatA[0].y", 1)
+        assert "_t252" not in src and "_t253" not in src and "ud[" not in src
+    else:
+        src = src.replace(
+            "cbuffer UserData : register(b0, space0) { uint4 ud[3]; };",
+            "cbuffer UserData : register(b0, space0) { uint4 ud[1]; };",
+            1,
+        )
+        src = src.replace("uint tblA = ud[2].x;", "uint tblA = ud[0].x;", 1)
+        assert "_t253" not in src
+    src = re.sub(r"min\(([^,;]+?), 999999u\)", r"min((\1) & 0x1FFFFFFFu, 999999u)", src)
+    return src
+
+
+def transform_ui_abi(src: str, abi: str) -> str:
+    assert abi in ("uldc", "lmb_t252")
+    src = src.replace("SamplerState _s0 : register(s0, space0);", "SamplerState _s0 : register(s2, space0);", 1)
+    if abi == "uldc":
+        src = src.replace(
+            "cbuffer UserData : register(b0, space0) { uint4 ud[3]; };\n"
+            "ByteAddressBuffer _t252 : register(t252, space1);\n",
+            "cbuffer FlatTableA : register(b0, space3) { uint4 rdx_flatA[4096]; };\n",
+            1,
+        )
+        src = src.replace("    uint tblA = ud[2].x;\n", "", 1)
+        src = src.replace("_t252.Load(min(((tblA + 32u) >> 5u) << 2u, 2147483584u))", "rdx_flatA[0].y", 1)
+        src = src.replace("_t252.Load(min(((tblA + 96u) >> 5u) << 2u, 2147483584u))", "rdx_flatA[0].w", 1)
+        src = src.replace("_t252.Load(min(((tblA + 64u) >> 5u) << 2u, 2147483584u))", "rdx_flatA[0].z", 1)
+        src = src.replace("_t252.Load(min((tblA >> 5u) << 2u, 2147483584u))", "rdx_flatA[0].x", 1)
+        assert "_t252" not in src and "ud[" not in src
+    else:
+        src = src.replace(
+            "cbuffer UserData : register(b0, space0) { uint4 ud[3]; };",
+            "cbuffer UserData : register(b0, space0) { uint4 ud[1]; };",
+            1,
+        )
+        src = src.replace("uint tblA = ud[2].x;", "uint tblA = ud[0].x;", 1)
+    src = re.sub(r"min\(([^,;]+?), 999999u\)", r"min((\1) & 0x1FFFFFFFu, 999999u)", src)
+    return src
+
+
 def compile_hlsl(hlsl_text: str, name: str) -> bytes:
     out_hlsl = os.path.join(BASE, "hdr_shaders", f"{name}.pixel.hlsl")
     out_dxil = os.path.join(BASE, "hdr_shaders", f"{name}.pixel.dxil")
@@ -1505,12 +1700,26 @@ variants = [
 ]
 
 compiled = {}
+all_syms = []
 for sym, fname, has_dm, has_nmb, has_mlut, has_noise in variants:
     hlsl = build_composite_variant(has_dm, has_nmb, has_mlut, has_noise)
     compiled[sym] = compile_hlsl(hlsl, fname)
+    all_syms.append(sym)
+    compiled[sym + "Uldc"] = compile_hlsl(transform_composite_abi(hlsl, "uldc"), fname + "_uldc")
+    all_syms.append(sym + "Uldc")
+    compiled[sym + "LmbT252"] = compile_hlsl(transform_composite_abi(hlsl, "lmb_t252"), fname + "_lmbt252")
+    all_syms.append(sym + "LmbT252")
 
 compiled["kRenoDxPq6c94"] = compile_hlsl(PQ_6C94_HLSL, "6c948c6e56430fb7_renodx")
+compiled["kRenoDxPq6c94Uldc"] = compile_hlsl(transform_pq_abi(PQ_6C94_HLSL, "uldc"), "6c948c6e56430fb7_renodx_uldc")
+compiled["kRenoDxPq6c94LmbT252"] = compile_hlsl(transform_pq_abi(PQ_6C94_HLSL, "lmb_t252"), "6c948c6e56430fb7_renodx_lmbt252")
 compiled["kRenoDxUi886e"] = compile_hlsl(UI_886E_HLSL, "886e627be0526323_renodx")
+compiled["kRenoDxUi886eUldc"] = compile_hlsl(transform_ui_abi(UI_886E_HLSL, "uldc"), "886e627be0526323_renodx_uldc")
+compiled["kRenoDxUi886eLmbT252"] = compile_hlsl(transform_ui_abi(UI_886E_HLSL, "lmb_t252"), "886e627be0526323_renodx_lmbt252")
+all_syms.extend([
+    "kRenoDxPq6c94", "kRenoDxPq6c94Uldc", "kRenoDxPq6c94LmbT252",
+    "kRenoDxUi886e", "kRenoDxUi886eUldc", "kRenoDxUi886eLmbT252",
+])
 
 orig_7c64_size, h_7c64 = load_shader_metadata(ORIG_7C64_DXIL, "kOrig7c64Size", "kOrig7c64Hash")
 orig_6c94_size, h_6c94 = load_shader_metadata(ORIG_6C94_DXIL, "kOrig6c94Size", "kOrig6c94Hash")
@@ -1537,8 +1746,9 @@ with open(OUT_HDR, "w", encoding="utf-8") as f:
     f.write("// Exact ISG1/OSG1 chunk hashes unique to 6c948c6e56430fb7 in [8000..16000] bytes\n")
     f.write("static constexpr uint64_t kPqIsg1Hash      = 0x1C448B4AD7EDC44BULL; // larp-shader translated\n")
     f.write("static constexpr uint64_t kPqOsg1Hash      = 0xF6A2D634682BDFF1ULL; // larp-shader translated\n")
-    f.write("static constexpr uint64_t kPqDxcIsg1Hash   = 0x98EE15B3E36C9872ULL; // dxc shader-replace\n")
-    f.write("static constexpr uint64_t kPqDxcOsg1Hash   = 0x55E011B9D35F6FBBULL; // dxc shader-replace\n")
+    f.write("static constexpr uint64_t kPqDxcIsg1Hash    = 0x98EE15B3E36C9872ULL; // dxc shader-replace\n")
+    f.write("static constexpr uint64_t kPqLmbDxcIsg1Hash = 0x98EA81C982BE90B2ULL; // LMB 0.6.2 dxc shader-replace (6c94/76cf)\n")
+    f.write("static constexpr uint64_t kPqDxcOsg1Hash    = 0x55E011B9D35F6FBBULL; // dxc shader-replace\n")
     f.write("// Exact ISG1/OSG1 chunk hashes unique to 886e627be0526323 in [4000..12000] bytes (0 false positives in 26,109 shaders)\n")
     f.write("static constexpr uint64_t kUiIsg1Hash      = 0x1DC6ABE1909A90B1ULL; // larp-shader translated\n")
     f.write("static constexpr uint64_t kUiOsg1Hash      = 0xF6A2D634682BDFF1ULL; // larp-shader translated\n\n")
@@ -1603,12 +1813,6 @@ with open(OUT_HDR, "w", encoding="utf-8") as f:
     f.write("    { 35984u, 0x4FD43432D6A6DF75ULL, 15u }, // MaskedLUTs + NMBDM (+Noise)\n")
     f.write("};\n\n")
 
-    all_syms = [
-        "kRenoDxCompPlain", "kRenoDxCompDM", "kRenoDxCompNMB", "kRenoDxCompNMBDM",
-        "kRenoDxCompNoise", "kRenoDxCompNoiseDM", "kRenoDxCompNoiseNMB", "kRenoDxCompNoiseNMBDM",
-        "kRenoDxCompMLUT", "kRenoDxCompMLUTDM", "kRenoDxCompMLUTNMB", "kRenoDxCompMLUTNMBDM",
-        "kRenoDxPq6c94", "kRenoDxUi886e",
-    ]
     for sym in all_syms:
         blob = compiled[sym]
         f.write(f"static constexpr uint8_t {sym}[{len(blob)}] = {{\n")
