@@ -1,0 +1,203 @@
+name: "Build hdr-larp v1.4.0 for VODKA"
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Setup MSVC x64 Developer Environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Build 13 VODKA stand-ins and patch hdr-larp v1.4.0
+        shell: python
+        run: |
+          import glob, os, re, shutil, subprocess, sys
+          from pathlib import Path
+
+          root = Path.cwd()
+          src_dir = root / "src"
+          shaders_dir = src_dir / "hdr_shaders"
+          tmp_dir = root / "build_vodka_hlsl"
+          out_dir = root / "dist" / "shader-replace"
+          tmp_dir.mkdir(parents=True, exist_ok=True)
+          out_dir.mkdir(parents=True, exist_ok=True)
+
+          # 1. Znajdź dxc.exe z Windows SDK razem z dxil.dll (wymagane do ważnego podpisu DXBC)
+          kits = sorted(
+              glob.glob(r"C:\Program Files (x86)\Windows Kits\10\bin\*\x64\dxc.exe"),
+              reverse=True,
+          )
+          dxc = next((p for p in kits if (Path(p).parent / "dxil.dll").is_file()), None)
+          assert dxc, "Nie znaleziono Windows SDK dxc.exe z dxil.dll obok!"
+          print(f"Using DXC: {dxc}")
+
+          # ID dla buildu gry Series X 1.0.2.1 (warianty MLUT używają flag z bitem Noise tak jak w v1.4.0)
+          TARGETS = [
+              ("76cf21306691cd0c", "6c948c6e56430fb7_renodx.pixel.hlsl", None, "pq"),
+              ("6cf64d35bc433830", "886e627be0526323_renodx.pixel.hlsl", None, "ui"),
+              ("6318f669e4f17d65", "7c649c422f6208e4_renodx_nmb.pixel.hlsl", 2, "comp"),
+              ("21da915f3071c7a5", "7c649c422f6208e4_renodx_noise.pixel.hlsl", 8, "comp"),
+              ("5970ee6dbc47ec61", "7c649c422f6208e4_renodx_noise_nmb.pixel.hlsl", 10, "comp"),
+              ("bfd618d6a92d6fbd", "7c649c422f6208e4_renodx_dm.pixel.hlsl", 1, "comp"),
+              ("04162eaed327d750", "7c649c422f6208e4_renodx_nmbdm.pixel.hlsl", 3, "comp"),
+              ("0d516ef9c316e80e", "7c649c422f6208e4_renodx_noise_dm.pixel.hlsl", 9, "comp"),
+              ("edc1d860ca8cdb6f", "7c649c422f6208e4_renodx_noise_nmbdm.pixel.hlsl", 11, "comp"),
+              ("be9c4e3519c1360a", "7c649c422f6208e4_renodx_mlut.pixel.hlsl", 12, "comp"),
+              ("31d25b75128c30a0", "7c649c422f6208e4_renodx_mlut_nmb.pixel.hlsl", 14, "comp"),
+              ("7e423c68e6346a24", "7c649c422f6208e4_renodx_mlut_dm.pixel.hlsl", 13, "comp"),
+              ("7a5b7c591df68abf", "7c649c422f6208e4_renodx_mlut_nmbdm.pixel.hlsl", 15, "comp"),
+          ]
+
+          # 2. Jeśli w repo brakuje wygenerowanych *_renodx*.pixel.hlsl, wygeneruj je przez build_renodx_shader.py
+          if any(not (shaders_dir / fname).is_file() for _, fname, _, _ in TARGETS):
+              print("Regenerating *_renodx*.pixel.hlsl via src/build_renodx_shader.py...")
+              env = os.environ.copy()
+              env["DXC"] = dxc
+              subprocess.run([sys.executable, str(src_dir / "build_renodx_shader.py")], check=True, env=env)
+
+          CBUFFER_RE = re.compile(
+              r"cbuffer\s+RenoDXConfig\s*:\s*register\s*\(\s*b13\s*,\s*space50\s*\)\s*\{(.*?)\}\s*;",
+              re.DOTALL,
+          )
+
+          def make_vanilla(hlsl: str) -> str:
+              m = CBUFFER_RE.search(hlsl)
+              assert m, "Nie znaleziono cbuffer RenoDXConfig : register(b13, space50)"
+              consts = ["// VODKA vanilla stand-in: b13/space50 replaced with zeroed static consts"]
+              for raw_line in m.group(1).splitlines():
+                  line = raw_line.split("//", 1)[0].strip()
+                  if not line:
+                      continue
+                  for decl in (d.strip() for d in line.split(";") if d.strip()):
+                      parts = decl.split()
+                      if len(parts) >= 2:
+                          ty, name = parts[0], parts[1]
+                          zero = "0u" if ty == "uint" else ("0" if ty == "int" else f"({ty})0")
+                          consts.append(f"static const {ty} {name} = {zero};")
+              return hlsl[:m.start()] + "\n".join(consts) + hlsl[m.end():]
+
+          def fnv1a64(blob: bytes) -> int:
+              h = 0xCBF29CE484222325
+              for b in blob:
+                  h = ((h ^ b) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+              return h
+
+          # 3. Skompiluj 13 stand-inów i zbierz ich dokładne rozmiary oraz hashe FNV-1a64
+          pq_entries, ui_entries, comp_entries = [], [], []
+          summary_lines = [f"DXC: {dxc}"]
+
+          for sid, fname, flags, role in TARGETS:
+              src_hlsl = (shaders_dir / fname).read_text(encoding="utf-8")
+              vanilla_hlsl = tmp_dir / f"{sid}.pixel.hlsl"
+              vanilla_hlsl.write_text(make_vanilla(src_hlsl), encoding="utf-8", newline="\n")
+              out_dxil = out_dir / f"{sid}.pixel.dxil"
+
+              if role in ("pq", "ui"):
+                  cmd = [dxc, "-T", "ps_6_6", "-E", "main", "-HV", "2021", "-O3",
+                         "-Qstrip_reflect", str(vanilla_hlsl), "-Fo", str(out_dxil)]
+              else:
+                  cmd = [dxc, "-enable-16bit-types", "-T", "ps_6_6", "-E", "main", "-O3",
+                         "-Qstrip_reflect", "-I", str(shaders_dir), str(vanilla_hlsl), "-Fo", str(out_dxil)]
+
+              subprocess.run(cmd, check=True)
+              blob = out_dxil.read_bytes()
+              assert blob[:4] == b"DXBC" and blob[4:20] != b"\x00" * 16, f"Niepodpisany kontener DXBC: {out_dxil}"
+              h = fnv1a64(blob)
+
+              if role == "pq":
+                  line = f"{{ {len(blob):5d}u, 0x{h:016X}ULL }}, // VODKA stand-in {sid}"
+                  pq_entries.append(line)
+              elif role == "ui":
+                  line = f"{{ {len(blob):5d}u, 0x{h:016X}ULL }}, // VODKA stand-in {sid}"
+                  ui_entries.append(line)
+              else:
+                  line = f"{{ {len(blob):5d}u, 0x{h:016X}ULL, {flags:2d}u }}, // VODKA stand-in {sid}"
+                  comp_entries.append(line)
+              summary_lines.append(f"{role:4s} {line}")
+              print(f"OK {sid}.pixel.dxil -> {line}")
+
+          (root / "dist" / "vodka-standin-hashes.txt").write_text("\n".join(summary_lines) + "\n", encoding="utf-8")
+
+          # 4. Dopisz wyliczone hashe do src/renodx_ps_dxil.h
+          hdr_path = src_dir / "renodx_ps_dxil.h"
+          hdr = hdr_path.read_text(encoding="utf-8")
+
+          def append_to_array(text: str, decl_prefix: str, lines: list[str]) -> str:
+              pat = re.compile(rf"({re.escape(decl_prefix)}\s*\{{.*?)(\n\}};)", re.DOTALL)
+              m = pat.search(text)
+              assert m, f"Nie znaleziono tablicy: {decl_prefix}"
+              insertion = "\n    // VODKA vanilla stand-ins (auto-generated)\n" + "\n".join(f"    {l}" for l in lines)
+              return text[:m.start(2)] + insertion + text[m.start(2):]
+
+          hdr = append_to_array(hdr, "static constexpr KnownPqShader kKnownPqShaders[] =", pq_entries)
+          hdr = append_to_array(hdr, "static constexpr KnownPqShader kKnownUiShaders[] =", ui_entries)
+          hdr = append_to_array(hdr, "static constexpr KnownCompositeShader kKnownCompositeShaders[] =", comp_entries)
+          hdr_path.write_text(hdr, encoding="utf-8", newline="\n")
+          print("Patched src/renodx_ps_dxil.h")
+
+          # 5. Nałóż poprawki VISIBILITY_ALL i match_classic_ui w src/larp_hdr_addon.cpp
+          cpp_path = src_dir / "larp_hdr_addon.cpp"
+          cpp = cpp_path.read_text(encoding="utf-8")
+
+          old_vis = (
+              "    auto check_vis = [&](reshade::api::shader_stage vis) {\n"
+              "        const uint32_t bits = static_cast<uint32_t>(vis);\n"
+              "        if (bits & kPixelBit) has_pixel_stage = true;\n"
+              "        if (bits & ~kAllowedStages) has_disallowed_stage = true;\n"
+              "    };"
+          )
+          new_vis = (
+              "    auto check_vis = [&](reshade::api::shader_stage vis) {\n"
+              "        uint32_t bits = static_cast<uint32_t>(vis);\n"
+              "        if (bits == static_cast<uint32_t>(reshade::api::shader_stage::all)) bits = kPixelBit; // VODKA\n"
+              "        if (bits & kPixelBit) has_pixel_stage = true;\n"
+              "        if (bits & ~kAllowedStages) has_disallowed_stage = true;\n"
+              "    };"
+          )
+          assert old_vis in cpp, "Nie znaleziono bloku check_vis w src/larp_hdr_addon.cpp"
+          cpp = cpp.replace(old_vis, new_vis, 1)
+
+          old_ui = (
+              "    const bool match_classic_ui =\n"
+              "        has_ps_ud && (ps_ud_count == 12u) &&\n"
+              "        has_ps_t252 && !has_ps_t253 && !has_ps_flat_a &&\n"
+              "        (ps_static_samplers == 1u) && (param_count <= 7u);"
+          )
+          new_ui = (
+              "    const bool match_classic_ui =\n"
+              "        has_ps_ud && (ps_ud_count == 12u) &&\n"
+              "        has_ps_t252 && !has_ps_t253 && !has_ps_flat_a &&\n"
+              "        (ps_static_samplers <= 1u) && (param_count <= 10u); // VODKA"
+          )
+          assert old_ui in cpp, "Nie znaleziono bloku match_classic_ui w src/larp_hdr_addon.cpp"
+          cpp = cpp.replace(old_ui, new_ui, 1)
+
+          cpp_path.write_text(cpp, encoding="utf-8", newline="\n")
+          print("Patched src/larp_hdr_addon.cpp")
+
+      - name: Compile larp-hdr.addon64
+        shell: cmd
+        run: |
+          call src\build.cmd
+          if errorlevel 1 exit /b %errorlevel%
+          copy /Y src\larp-hdr.addon64 dist\larp-hdr.addon64
+          if exist ReShade.ini copy /Y ReShade.ini dist\ReShade.ini
+
+      - name: Upload VODKA HDR fix package
+        uses: actions/upload-artifact@v4
+        with:
+          name: hdr-larp-v1.4.0-vodka-win64
+          path: dist/
+          if-no-files-found: error
